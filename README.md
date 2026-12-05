@@ -259,6 +259,14 @@ coercing it the way `JSON.stringify` used to:
 - **An object member whose value is `undefined` rejects the whole value** —
   it is not dropped. So do `NaN` / `Infinity`, `Date`, `Map` / `Set`, and any
   class instance including `Error` (a `toJSON` method does not help).
+- Since 0.13, a string — or an object key — that contains an unpaired
+  UTF-16 surrogate (`"\uD800"`) is not a `JsonValue` either. An object key
+  (the `key` attribute / property, or the file name it defaults to) or a
+  `bucket` / `prefix` / `content-type` value with one is refused by the
+  browser-side proxy (`WC_BINDABLE_INVALID_JSON_VALUE`) before anything is
+  sent, and the Shell dispatches the rejection. (Up to 0.12 it was sent,
+  and the bundled SigV4 signer encodes the surrogate as U+FFFD, so the
+  object was stored under a key other than the one requested.)
 - A rejected **property value** is dropped by `RemoteShellProxy` with a
   server-side warning (`dropped update for "…"`); the browser keeps its last
   value. A rejected **command result** rejects the RPC with
@@ -279,11 +287,11 @@ relies on a class-instance error reaching the browser. Those now fail
 loudly: the RPC rejects with the code above and the Shell dispatches it as
 `s3-uploader:error`.
 
-Keep `@wc-bindable/remote` on `^0.10` on both ends, together with this
-package. Your server constructs `RemoteShellProxy` from **its own**
-dependency, so upgrading only that to 0.10 applies these rules to an older
-`@csbc-dev/s3-uploader` — the combination that silently loses Core-side
-errors and `metadata`.
+Keep `@wc-bindable/remote` on the same range as this package on both ends
+(`^0.14` for this release). Your server constructs `RemoteShellProxy` from
+**its own** dependency, so a server on 0.10 or later applies these rules
+even to an `@csbc-dev/s3-uploader` that predates them (0.1.x) — the
+combination that silently loses Core-side errors and `metadata`.
 
 ## Component API
 
@@ -796,10 +804,10 @@ object or a string is turned into an `Error` with the same `name` /
 
 | failure | `s3-uploader:error` detail / `el.error` on a remote `<s3-uploader>` | `upload()` rejects with |
 |---|---|---|
-| inside the Core and published on its `error` — provider rejection, fatal `registerPostProcess` hook, `completeMultipart` failure | plain `{ name, message }`, mirrored from `S3Core.error` (no class, no `stack`, no extra fields) — dispatched **once** | the `Error` that `RemoteCoreProxy` rebuilds from the throw envelope (`name`, `message`, a string `code` when the error had one, and whatever `stack` the server's `RemoteShellProxy` sends) |
+| inside the Core and published on its `error` — provider rejection, fatal `registerPostProcess` hook, `completeMultipart` failure | plain `{ name, message }`, mirrored from `S3Core.error` (no class, no `stack`, no extra fields) — dispatched **once** | the `Error` that `RemoteCoreProxy` rebuilds from the throw envelope (`name`, `message`, a string `code` when the error had one; a server `stack` only if the server's `RemoteShellProxy` was created with `includeStack: true`) |
 | inside the Core but **not** published — argument / state validation (`bucket is required`, `complete() key mismatch`, `… without an active upload`), a request superseded by a newer one | that rebuilt `Error` — dispatched by the Shell, once | the same instance |
 | in the browser — `PutHttpError`, `MissingEtagError` | the real `Error` instance, dispatched by the Shell | the same instance |
-| in the remote layer, outside any Core command — `WC_BINDABLE_TIMEOUT`, `_DISPOSED`, `_TERMINAL_FAILURE`, `_INVALID_JSON_VALUE`, `_INVALID_RETURN_VALUE`, … | the `Error` from `@wc-bindable/remote`, with its `code` — dispatched by the Shell | the same instance |
+| in the remote layer, outside any Core command — `WC_BINDABLE_TIMEOUT`, `_SYNC_TIMEOUT`, `_DISPOSED`, `_TERMINAL_FAILURE`, `_INVALID_JSON_VALUE`, `_INVALID_RETURN_VALUE`, `WCB_REMOTE_PENDING_LIMIT`, … | the `Error` from `@wc-bindable/remote`, with its `code` — dispatched by the Shell | the same instance |
 | the WebSocket failing to connect or dropping | `Error("[@csbc-dev/s3-uploader] WebSocket connection failed: <url>")` / `… connection lost: <url>`, dispatched by the Shell — once, however much was in flight | what the in-flight operation failed with as a consequence: `WC_BINDABLE_DISPOSED` for a pending Core command, `upload aborted.` for a cancelled PUT. These are **not** dispatched again. |
 
 Every failure produces exactly one `s3-uploader:error` — also under
@@ -807,6 +815,19 @@ Every failure produces exactly one `s3-uploader:error` — also under
 dispatches a failure itself unless it has already been delivered: by the
 Core's `error` mirror while that command was in flight, or by the
 WebSocket-failure event for the drop that caused it.
+
+A call made before the connection's handshake has completed — the
+`bucket` / `prefix` / `content-type` sync when the element connects, or an
+`upload()` started right after — waits in `RemoteCoreProxy` until the
+server's `sync` response has been applied. If the server never answers,
+the proxy gives up after 30 s (its `syncTimeoutMs`): each waiting call
+rejects with `WC_BINDABLE_SYNC_TIMEOUT`, and every later call with
+`WC_BINDABLE_TERMINAL_FAILURE`, until the element is disconnected and
+connected again (or the WebSocket closes, which is reported as a
+connection failure, as above). This is the exception to the one-event
+rule: the Shell dispatches each of those rejections. (Before
+`@wc-bindable/remote` 0.11 such an `upload()` waited forever, and each
+connect-time sync timed out on its own with `WC_BINDABLE_TIMEOUT`.)
 
 `S3Core.error` itself (what server-side code reads, and the `detail` of the
 Core's own `s3-uploader:error`) is always the plain `{ name, message }`
@@ -834,8 +855,11 @@ browser itself, so your code never sees that promise.
   forwards and accepts only declared names, so this value is never sent in a
   `sync` or an `update` and cannot be invoked or set. The failed command's
   own `throw` reply is unchanged: `RemoteShellProxy` still builds it from
-  the rethrown `Error` (the last column of the table), and that envelope
-  includes `stack` and a JSON-safe `cause`.
+  the rethrown `Error` (the last column of the table). That envelope
+  carries `name`, `message` and a string `code`; it adds `stack` and a
+  JSON-safe `cause` only when the server creates `RemoteShellProxy` with
+  `includeStack` / `includeCause`, which `@wc-bindable/remote` leaves off
+  by default since 0.11 — keep them off for browser clients.
 
 When you call Core commands directly (no remote layer), the rejected promise
 carries the same instance.
