@@ -300,6 +300,57 @@ describe("remote Shell — Core rejections that publish no `error` are dispatche
   });
 });
 
+describe("remote Shell — a call declined at a pending-call limit (@wc-bindable/remote >= 0.13)", () => {
+  it("is dispatched even when another command's Core publish lands in its window", async () => {
+    // `RemoteShellProxy` answers a call over `maxPendingCalls` (on by default
+    // since 0.13) with `WCB_REMOTE_SHELL_PENDING_LIMIT`, outside the reserved
+    // `WC_BINDABLE_` namespace, and never starts it. Here another call holds
+    // the shell's only slot and the Core publishes an unrelated error
+    // meanwhile. Reading that publish as this call's answer would leave the
+    // refusal unreported, although the Core never ran the call.
+    const { client, server: inner } = pairedTransports();
+    const provider = new TestProvider();
+    const realPresign = provider.presignUpload.bind(provider);
+    provider.presignUpload = (key, o) =>
+      key === "held" ? new Promise<PresignedUpload>(() => { /* holds the slot */ }) : realPresign(key, o);
+    const core = new S3Core(provider);
+    core.bucket = "b";
+    const other = new Error("another command failed");
+    let injected = false;
+    const server: ServerTransport = {
+      send: (m) => inner.send(m),
+      onMessage: (handler) => inner.onMessage((m) => {
+        if (!injected && m.type === "cmd" && m.name === "requestUpload") {
+          injected = true;
+          handler({ type: "cmd", id: "held", name: "requestUpload", args: ["held", 1] } as ClientMessage);
+          (core as unknown as { _setError(e: unknown): void })._setError(other);
+        }
+        handler(m);
+      }),
+    };
+    const shellProxy = new RemoteShellProxy(core, server, { maxPendingCalls: 1 });
+    try {
+      const el = document.createElement("s3-uploader") as S3;
+      const errors = recordErrors(el);
+      document.body.appendChild(el);
+      mounted.push(el);
+      (el as any)._connectRemote(client);
+      await flushMany();
+      el.key = "k";
+      el.file = new Blob(["x"]);
+
+      const rejection = await rejectionOf(el.upload());
+      await flushMany();
+
+      expect(rejection.code).toBe("WCB_REMOTE_SHELL_PENDING_LIMIT");
+      expect(errors).toEqual([{ name: "Error", message: "another command failed" }, rejection]);
+      expect(el.error).toBe(rejection);
+    } finally {
+      shellProxy.dispose();
+    }
+  });
+});
+
 describe("remote Shell — Core-published failures are still the mirror's single event", () => {
   async function connect(provider: IS3Provider): Promise<{ el: S3; core: S3Core; errors: unknown[] }> {
     const { client, server } = pairedTransports();

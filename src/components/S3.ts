@@ -10,6 +10,8 @@ import { normaliseError } from "../normaliseError.js";
 import {
   createRemoteCoreProxy,
   WebSocketClientTransport,
+  PENDING_LIMIT_ERROR_CODE,
+  SHELL_PENDING_LIMIT_ERROR_CODE,
   type RemoteCoreProxy,
   type ClientTransport,
 } from "@wc-bindable/remote";
@@ -49,6 +51,20 @@ const PROTOCOL_CODE_PREFIX = "WC_BINDABLE_";
 const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
 
 /**
+ * The two codes `@wc-bindable/remote` uses, outside the reserved namespace,
+ * for a call it declined at a pending-call limit without starting it: the
+ * consumer's `maxPendingInvocations` (`WCB_REMOTE_PENDING_LIMIT`, the call is
+ * never sent) and the producer's `maxPendingCalls`
+ * (`WCB_REMOTE_SHELL_PENDING_LIMIT`, answered before the Core is touched).
+ * Both limits are on by default since remote 0.13 (1 024 each), and a
+ * server may set `maxPendingCalls` lower. (Same set as the Stripe Shell's.)
+ */
+const PENDING_LIMIT_CODES: ReadonlySet<string> = new Set([
+  PENDING_LIMIT_ERROR_CODE,
+  SHELL_PENDING_LIMIT_ERROR_CODE,
+]);
+
+/**
  * `true` when a rejected RPC failed in the remote layer itself rather than
  * inside a Core command — i.e. the Core never ran `_setError` for it, so no
  * `error` update is coming through the `bind()` mirror.
@@ -72,11 +88,11 @@ const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
  * `throw` envelope — so it can be a Core failure.
  *
  * The pending-call limits added in 0.13 reject with implementation codes
- * outside that namespace (`WCB_REMOTE_PENDING_LIMIT` on the consumer,
- * `WCB_REMOTE_SHELL_PENDING_LIMIT` from the producer). They answer `false`
- * here and are settled by observation like a Core failure: the Core
- * published nothing for them, so `_setRpcErrorState` dispatches them unless
- * another command's publish happens to land in the same window.
+ * outside that namespace (`PENDING_LIMIT_CODES`: `WCB_REMOTE_PENDING_LIMIT`
+ * on the consumer, `WCB_REMOTE_SHELL_PENDING_LIMIT` from the producer). The
+ * call is declined before the Core is touched, so they answer `true` too.
+ * Settled by observation instead, such a refusal went unreported whenever
+ * another command's publish landed in its window.
  *
  * A `false` here does NOT mean the mirror delivered the failure: an
  * application code (`AccessDenied`, …) or no code at all is a Core failure
@@ -89,9 +105,9 @@ const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
  */
 function isRemoteLayerFailure(error: unknown): boolean {
   const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === "string"
-    && code.startsWith(PROTOCOL_CODE_PREFIX)
-    && code !== REMOTE_THROW_CODE;
+  if (typeof code !== "string") return false;
+  if (PENDING_LIMIT_CODES.has(code)) return true;
+  return code.startsWith(PROTOCOL_CODE_PREFIX) && code !== REMOTE_THROW_CODE;
 }
 
 /**
