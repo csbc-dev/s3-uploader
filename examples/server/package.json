@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "engines": {
-    "node": ">=20.12"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@csbc-dev/s3-uploader": "file:../..",
-    "@wc-bindable/remote": "^0.10.0",
+    "@wc-bindable/remote": "^0.14.0",
     "ws": "^8.20.0"
   }
 }
