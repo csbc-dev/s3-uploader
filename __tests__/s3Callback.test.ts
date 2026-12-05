@@ -149,13 +149,15 @@ describe("S3Callback async-attach race", () => {
     cb.innerHTML = `<script type="module">export default () => {}</script>`;
     document.body.appendChild(cb);
 
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 10));
-
-    const callbackEventCalls = addSpy.mock.calls.filter(
+    const callbackEventCalls = () => addSpy.mock.calls.filter(
       ([name]) => typeof name === "string" && name === "s3-uploader:completed-changed",
     );
-    expect(callbackEventCalls).toHaveLength(1);
+    // The Blob-URL import settles on its own schedule, so wait for the listener
+    // itself: a fixed 10 ms was too short when the suites run in parallel.
+    await vi.waitFor(() => expect(callbackEventCalls()).toHaveLength(1));
+    // Exactly one: a second attach would show up shortly after the first.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(callbackEventCalls()).toHaveLength(1);
 
     addSpy.mockRestore();
     document.body.removeChild(cb);
