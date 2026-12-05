@@ -300,6 +300,57 @@ describe("remote Shell — Core rejections that publish no `error` are dispatche
   });
 });
 
+describe("remote Shell — a call declined at a pending-call limit (@wc-bindable/remote >= 0.13)", () => {
+  it("is dispatched even when another command's Core publish lands in its window", async () => {
+    // `RemoteShellProxy` answers a call over `maxPendingCalls` (on by default
+    // since 0.13) with `WCB_REMOTE_SHELL_PENDING_LIMIT`, outside the reserved
+    // `WC_BINDABLE_` namespace, and never starts it. Here another call holds
+    // the shell's only slot and the Core publishes an unrelated error
+    // meanwhile. Reading that publish as this call's answer would leave the
+    // refusal unreported, although the Core never ran the call.
+    const { client, server: inner } = pairedTransports();
+    const provider = new TestProvider();
+    const realPresign = provider.presignUpload.bind(provider);
+    provider.presignUpload = (key, o) =>
+      key === "held" ? new Promise<PresignedUpload>(() => { /* holds the slot */ }) : realPresign(key, o);
+    const core = new S3Core(provider);
+    core.bucket = "b";
+    const other = new Error("another command failed");
+    let injected = false;
+    const server: ServerTransport = {
+      send: (m) => inner.send(m),
+      onMessage: (handler) => inner.onMessage((m) => {
+        if (!injected && m.type === "cmd" && m.name === "requestUpload") {
+          injected = true;
+          handler({ type: "cmd", id: "held", name: "requestUpload", args: ["held", 1] } as ClientMessage);
+          (core as unknown as { _setError(e: unknown): void })._setError(other);
+        }
+        handler(m);
+      }),
+    };
+    const shellProxy = new RemoteShellProxy(core, server, { maxPendingCalls: 1 });
+    try {
+      const el = document.createElement("s3-uploader") as S3;
+      const errors = recordErrors(el);
+      document.body.appendChild(el);
+      mounted.push(el);
+      (el as any)._connectRemote(client);
+      await flushMany();
+      el.key = "k";
+      el.file = new Blob(["x"]);
+
+      const rejection = await rejectionOf(el.upload());
+      await flushMany();
+
+      expect(rejection.code).toBe("WCB_REMOTE_SHELL_PENDING_LIMIT");
+      expect(errors).toEqual([{ name: "Error", message: "another command failed" }, rejection]);
+      expect(el.error).toBe(rejection);
+    } finally {
+      shellProxy.dispose();
+    }
+  });
+});
+
 describe("remote Shell — Core-published failures are still the mirror's single event", () => {
   async function connect(provider: IS3Provider): Promise<{ el: S3; core: S3Core; errors: unknown[] }> {
     const { client, server } = pairedTransports();
@@ -370,15 +421,15 @@ describe("remote Shell — Core-published failures are still the mirror's single
 
 describe("remote Shell — only an `error` update applied after the connection's initial sync is a Core publish", () => {
   // `_remoteErrorSeq` decides step 3 of `_setRpcErrorState` ("the Core
-  // already published this failure"). The `sync` snapshot — and any
-  // `update` that reaches the client before it — is Core state from before
-  // the producer processed anything this connection sent: the producer
-  // answers `sync` first, in order. An RPC the Shell sends before the
-  // snapshot arrives (the input `setWithAck`s of `_connectRemote`, an
-  // `upload()` started right after connecting — the proxy's default
-  // `preSyncBehavior: "eager"`) used to see a stale error in the snapshot as
-  // "the Core published", and a rejection the Core never published went
-  // unreported. Same rule as the Stripe Shell (`_observeSyncFrames`).
+  // already published this failure"). The `sync` snapshot is Core state from
+  // before the producer processed anything this connection sent: the proxy
+  // holds every call made before the snapshot arrives (the input
+  // `setWithAck`s of `_connectRemote`, an `upload()` started right after
+  // connecting) and sends it once the snapshot has been applied. Such an RPC
+  // takes its error window when it is made, though, so counting a stale error
+  // in the snapshot made it look like "the Core published", and a rejection
+  // the Core never published went unreported. Same rule as the Stripe Shell
+  // (`_observeSyncFrames`).
 
   const STALE = { name: "Error", message: "earlier failure" };
 
@@ -414,8 +465,9 @@ describe("remote Shell — only an `error` update applied after the connection's
 
   /**
    * `pairedTransports` plus a log of the client's sends and receipts, so a
-   * test can show its RPC really went out before the `sync` response came
-   * back. `beforeSync` is pushed by the producer ahead of its `sync` answer.
+   * test can show its RPC was made before the `sync` response came back (a
+   * test pushes `"called"` right after making it). `beforeSync` is pushed by
+   * the producer ahead of its `sync` answer.
    */
   function trackedTransports(beforeSync?: ServerMessage): {
     client: ClientTransport; server: ServerTransport; order: string[];
@@ -455,12 +507,21 @@ describe("remote Shell — only an `error` update applied after the connection's
     return { el, errors };
   }
 
-  function sentBeforeSync(order: string[], send: string): void {
+  /**
+   * The RPC was made before the `sync` response arrived, so its error window
+   * predates the snapshot; the proxy held it and sent it after the snapshot
+   * was applied (`@wc-bindable/remote` ≥ 0.11 queues pre-sync calls).
+   */
+  function madeBeforeSync(order: string[], send: string): void {
+    const sync = order.indexOf("recv:sync");
+    expect(sync).toBeGreaterThanOrEqual(0);
+    expect(order).toContain("called");
+    expect(order.indexOf("called")).toBeLessThan(sync);
     expect(order).toContain(send);
-    expect(order.indexOf(send)).toBeLessThan(order.indexOf("recv:sync"));
+    expect(order.indexOf(send)).toBeGreaterThan(sync);
   }
 
-  it("a setWithAck sent before sync that the Core's input validation rejects is dispatched once", async () => {
+  it("a setWithAck made before sync that the Core's input validation rejects is dispatched once", async () => {
     const provider = new SwitchableProvider();
     const core = new BucketAllowlistCore(provider);
     core.bucket = "b";
@@ -470,9 +531,10 @@ describe("remote Shell — only an `error` update applied after the connection's
     const { el, errors } = mountElement({ bucket: "other-tenant" });
 
     (el as any)._connectRemote(client);
+    order.push("called");
     await flushMany();
 
-    sentBeforeSync(order, "send:set:bucket");
+    madeBeforeSync(order, "send:set:bucket");
     expect(order).toContain("recv:throw");
     // The snapshot's stale error is mirrored (it is the Core's state), and the
     // rejection the Core never published is reported once on top of it.
@@ -488,7 +550,7 @@ describe("remote Shell — only an `error` update applied after the connection's
   it.each([
     ["before", true],
     ["after", false],
-  ] as const)("an upload() sent %s the sync that fails Core validation is dispatched once", async (_when, preSync) => {
+  ] as const)("an upload() made %s the sync that fails Core validation is dispatched once", async (_when, preSync) => {
     const provider = new SwitchableProvider();
     const core = new S3Core(provider);
     core.bucket = "b";
@@ -501,10 +563,12 @@ describe("remote Shell — only an `error` update applied after the connection's
 
     (el as any)._connectRemote(client);
     if (!preSync) await flushMany();
-    const rejection = await rejectionOf(el.upload());
+    const pending = el.upload();
+    order.push("called");
+    const rejection = await rejectionOf(pending);
     await flushMany();
 
-    if (preSync) sentBeforeSync(order, "send:cmd:requestUpload");
+    if (preSync) madeBeforeSync(order, "send:cmd:requestUpload");
     expect(rejection.message).toMatch(/bucket is required/);
     expect(errors).toEqual([STALE, rejection]);
     expect(errors[1]).toBe(rejection);
@@ -525,12 +589,17 @@ describe("remote Shell — only an `error` update applied after the connection's
     el.file = new Blob(["x"]);
 
     (el as any)._connectRemote(client);
-    const rejection = await rejectionOf(el.upload());
+    const pending = el.upload();
+    order.push("called");
+    const rejection = await rejectionOf(pending);
     await flushMany();
 
-    sentBeforeSync(order, "send:cmd:requestUpload");
+    madeBeforeSync(order, "send:cmd:requestUpload");
     expect(order.indexOf("recv:update:error")).toBeLessThan(order.indexOf("recv:sync"));
-    expect(errors).toEqual([early, STALE, rejection]);
+    // `@wc-bindable/remote` ≥ 0.12 drops an `update` that arrives before the
+    // `sync` response (the snapshot carries the current value), so it is not
+    // even mirrored — let alone counted as the upload's publish.
+    expect(errors).toEqual([STALE, rejection]);
     expect(el.error).toBe(rejection);
   });
 
@@ -546,10 +615,12 @@ describe("remote Shell — only an `error` update applied after the connection's
     el.file = new Blob(["x"]);
 
     (el as any)._connectRemote(client);
-    const rejection = await rejectionOf(el.upload());
+    const pending = el.upload();
+    order.push("called");
+    const rejection = await rejectionOf(pending);
     await flushMany();
 
-    sentBeforeSync(order, "send:cmd:requestUpload");
+    madeBeforeSync(order, "send:cmd:requestUpload");
     expect(rejection.message).toBe("denied now");
     // The snapshot, then the Core's own publish — and nothing from the Shell.
     expect(errors).toEqual([STALE, { name: "Error", message: "denied now" }]);
@@ -557,20 +628,24 @@ describe("remote Shell — only an `error` update applied after the connection's
     expect(el.error).toEqual({ name: "Error", message: "denied now" });
   });
 
-  it("a Core-published failure of a pre-sync setWithAck is still the mirror's single event", async () => {
-    // A subclass whose setter publishes before throwing (the Core's own
-    // `_setError` path): the publish arrives after the snapshot, so it counts.
-    class PublishingCore extends S3Core {
-      override get bucket(): string { return super.bucket; }
-      override set bucket(value: string) {
-        if (value !== "b") {
-          const err = new Error(`bucket "${value}" is not allowed`);
-          (this as unknown as { _setError(e: unknown): void })._setError(err);
-          throw err;
-        }
-        super.bucket = value;
+  /**
+   * A subclass whose setter publishes before throwing (the Core's own
+   * `_setError` path).
+   */
+  class PublishingCore extends S3Core {
+    override get bucket(): string { return super.bucket; }
+    override set bucket(value: string) {
+      if (value !== "b") {
+        const err = new Error(`bucket "${value}" is not allowed`);
+        (this as unknown as { _setError(e: unknown): void })._setError(err);
+        throw err;
       }
+      super.bucket = value;
     }
+  }
+
+  it("a Core-published failure of a pre-sync setWithAck is still the mirror's single event", async () => {
+    // The publish arrives after the snapshot, so it counts.
     const provider = new SwitchableProvider();
     const core = new PublishingCore(provider);
     core.bucket = "b";
@@ -580,9 +655,60 @@ describe("remote Shell — only an `error` update applied after the connection's
     const { el, errors } = mountElement({ bucket: "other-tenant" });
 
     (el as any)._connectRemote(client);
+    order.push("called");
     await flushMany();
 
-    sentBeforeSync(order, "send:set:bucket");
+    madeBeforeSync(order, "send:set:bucket");
+    expect(errors).toEqual([STALE, { name: "Error", message: 'bucket "other-tenant" is not allowed' }]);
+    expect(el.error).toEqual({ name: "Error", message: 'bucket "other-tenant" is not allowed' });
+  });
+
+  it("a publish delivered synchronously while the proxy sends its held calls still counts", async () => {
+    // The proxy sends the calls it held for the `sync` response from inside
+    // that response's handler. On a transport that delivers synchronously the
+    // Core's publish for such a call arrives before the handler returns, so
+    // the snapshot window must close at the first held call, not when the
+    // handler returns — otherwise the publish is taken for the snapshot and
+    // the Shell dispatches the rejection a second time.
+    const log: string[] = [];
+    let clientHandler: ((m: ServerMessage) => void) | null = null;
+    let serverHandler: ((m: ClientMessage) => void) | null = null;
+    const deliver = (m: ServerMessage): void => {
+      if (m.type !== "sync") {
+        log.push(m.type === "update" ? `recv:update:${m.name}` : `recv:${m.type}`);
+        clientHandler?.(m);
+        return;
+      }
+      log.push("sync:start");
+      clientHandler?.(m);
+      log.push("sync:end");
+    };
+    // Every frame is delivered synchronously, except the `sync` response:
+    // it arrives a microtask later, so the connect-time `setWithAck`s are
+    // still held by the proxy when it lands.
+    const client: ClientTransport = {
+      send: (m) => serverHandler?.(JSON.parse(JSON.stringify(m)) as ClientMessage),
+      onMessage: (h) => { clientHandler = h; },
+    };
+    const server: ServerTransport = {
+      send: (m) => {
+        const frame = JSON.parse(JSON.stringify(m)) as ServerMessage;
+        if (frame.type === "sync") queueMicrotask(() => deliver(frame));
+        else deliver(frame);
+      },
+      onMessage: (h) => { serverHandler = h; },
+    };
+    const provider = new SwitchableProvider();
+    const core = new PublishingCore(provider);
+    core.bucket = "b";
+    await primeStaleCoreError(core, provider);
+    new RemoteShellProxy(core, server);
+    const { el, errors } = mountElement({ bucket: "other-tenant" });
+
+    (el as any)._connectRemote(client);
+    await flushMany();
+
+    expect(log).toEqual(["sync:start", "recv:update:error", "recv:throw", "sync:end"]);
     expect(errors).toEqual([STALE, { name: "Error", message: 'bucket "other-tenant" is not allowed' }]);
     expect(el.error).toEqual({ name: "Error", message: 'bucket "other-tenant" is not allowed' });
   });
@@ -610,10 +736,12 @@ describe("remote Shell — only an `error` update applied after the connection's
     el.file = new Blob(["x"]);
 
     (el as any)._connectRemote(client);
-    const rejection = await rejectionOf(el.upload());
+    const pending = el.upload();
+    order.push("called");
+    const rejection = await rejectionOf(pending);
     await flushMany();
 
-    sentBeforeSync(order, "send:cmd:requestUpload");
+    madeBeforeSync(order, "send:cmd:requestUpload");
     expect(errors).toEqual([STALE, rejection]);
     expect(el.error).toBe(rejection);
   });

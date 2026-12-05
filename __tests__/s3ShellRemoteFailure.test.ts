@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { S3 } from "../src/components/S3";
 import { S3Core } from "../src/core/S3Core";
 import { setConfig } from "../src/config";
 import {
   RemoteShellProxy,
+  buildDeclarationFingerprint,
   type ClientMessage,
   type ClientTransport,
   type ServerMessage,
@@ -28,9 +29,16 @@ class SilentTransport implements ClientTransport {
   send(message: ClientMessage): void {
     // Auto-resolve only the initial sync handshake so the proxy can finish
     // constructing. Everything after that is silently dropped — simulating
-    // a WebSocket that opened but then died mid-session.
+    // a WebSocket that opened but then died mid-session. The reply carries
+    // the wire baseline; without it `@wc-bindable/remote` ≥ 0.12 refuses the
+    // handshake and the proxy is dead before the test starts.
     if (message.type === "sync") {
-      queueMicrotask(() => this._onMessage?.({ type: "sync", values: {}, capabilities: {} }));
+      queueMicrotask(() => this._onMessage?.({
+        type: "sync",
+        values: {},
+        capabilities: { setAck: true, undefinedProperties: true, getterFailures: true },
+        declarationFingerprint: buildDeclarationFingerprint(S3Core.wcBindable),
+      }));
     }
   }
   onMessage(handler: (m: ServerMessage) => void): void { this._onMessage = handler; }
@@ -96,6 +104,44 @@ describe("S3 Shell — WebSocket failure teardown", () => {
       // reaches "no core attached" when neither proxy nor local core exist.
       await expect(el.upload()).rejects.toThrow(/no core attached/);
     } finally {
+      el.remove();
+    }
+  });
+
+  it("a handshake the server never answers rejects the calls held for it after 30 s, then later calls fail fast", async () => {
+    // @wc-bindable/remote ≥ 0.11 holds every call made before the `sync`
+    // response and gives up on the response after `syncTimeoutMs` (30 s).
+    // Before that an `upload()` against such a server waited forever.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const sent: ClientMessage[] = [];
+    const transport: ClientTransport = { send: (m) => { sent.push(m); }, onMessage: () => {} };
+    const el = document.createElement("s3-uploader") as S3;
+    el.setAttribute("bucket", "b");
+    const errors: Array<{ code?: string }> = [];
+    el.addEventListener("s3-uploader:error", (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      if (detail != null) errors.push(detail);
+    });
+    document.body.appendChild(el);
+    try {
+      (el as any)._connectRemote(transport);
+      el.file = new Blob(["x"]);
+      const first = el.upload().catch((e: unknown) => e as { code?: string });
+
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect((await first).code).toBe("WC_BINDABLE_SYNC_TIMEOUT");
+      // Nothing but the `sync` request ever went out.
+      expect(sent.map(m => m.type)).toEqual(["sync"]);
+      // The connect-time `bucket` sync and the upload, each dispatched.
+      expect(errors.map(e => e.code)).toEqual(["WC_BINDABLE_SYNC_TIMEOUT", "WC_BINDABLE_SYNC_TIMEOUT"]);
+
+      await expect(el.upload()).rejects.toMatchObject({ code: "WC_BINDABLE_TERMINAL_FAILURE" });
+      expect(errors.map(e => e.code)).toEqual([
+        "WC_BINDABLE_SYNC_TIMEOUT", "WC_BINDABLE_SYNC_TIMEOUT", "WC_BINDABLE_TERMINAL_FAILURE",
+      ]);
+    } finally {
+      vi.useRealTimers();
       el.remove();
     }
   });

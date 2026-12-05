@@ -326,6 +326,25 @@ describe("S3 Shell over @wc-bindable/remote 0.10 — JsonValue gate regressions"
       expect(core.loading).toBe(false);
     });
 
+    it("a key with an unpaired surrogate is refused before sending (@wc-bindable/remote ≥ 0.13)", async () => {
+      // Up to 0.12 the key reached the Core, and the SigV4 encoder signed it
+      // with the surrogate replaced by U+FFFD — a different key.
+      const provider = new TestProvider();
+      const { el, core, wire, errors } = await connect(provider);
+      el.key = "report-\uD800.pdf";
+      el.file = new Blob(["x"]);
+
+      await expect(el.upload()).rejects.toMatchObject({ code: "WC_BINDABLE_INVALID_JSON_VALUE" });
+      await flushMany();
+
+      expect(errors).toHaveLength(1);
+      expect((errors[0] as { code?: string }).code).toBe("WC_BINDABLE_INVALID_JSON_VALUE");
+      expect(el.error).toBe(errors[0]);
+      expect(cmdArgs(wire, "requestUpload")).toEqual([]);
+      expect(provider.presignUploadCalls).toBe(0);
+      expect(core.key).toBe("");
+    });
+
     it("transport closed mid-RPC (WC_BINDABLE_TERMINAL_FAILURE)", async () => {
       let release: () => void = () => {};
       const gate = new Promise<void>(r => { release = r; });
@@ -489,15 +508,19 @@ describe("S3 Shell over @wc-bindable/remote 0.10 — JsonValue gate regressions"
       expect(propText).not.toContain("REQ-7f3a");
       expect(propText).not.toContain("\"stack\"");
       // The command's own `throw` envelope is what RemoteShellProxy builds
-      // from the rethrown Error (name / message / stack / code / a JSON-safe
-      // cause — upstream behaviour, unchanged here). The accessor adds nothing
-      // to it, and fields only the instance has never cross.
+      // from the rethrown Error: name / message / code, plus `stack` and a
+      // JSON-safe `cause` only if the server opts in (`includeStack` /
+      // `includeCause`, off by default since @wc-bindable/remote 0.11 —
+      // upstream behaviour, unchanged here). The accessor adds nothing to it,
+      // and fields only the instance has never cross.
       const throws = wire.received.filter(m => m.type === "throw");
       expect(throws).toHaveLength(1);
       const throwText = JSON.stringify(throws);
       expect(throwText).not.toContain("originalError");
       expect(throwText).not.toContain("$metadata");
       expect(throwText).not.toContain("REQ-7f3a");
+      expect(throwText).not.toContain("\"stack\"");
+      expect(throwText).not.toContain("socket hang up");
       expect(shellLogger.warn).not.toHaveBeenCalled();
     });
 

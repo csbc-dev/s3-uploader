@@ -10,6 +10,8 @@ import { normaliseError } from "../normaliseError.js";
 import {
   createRemoteCoreProxy,
   WebSocketClientTransport,
+  PENDING_LIMIT_ERROR_CODE,
+  SHELL_PENDING_LIMIT_ERROR_CODE,
   type RemoteCoreProxy,
   type ClientTransport,
 } from "@wc-bindable/remote";
@@ -49,6 +51,20 @@ const PROTOCOL_CODE_PREFIX = "WC_BINDABLE_";
 const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
 
 /**
+ * The two codes `@wc-bindable/remote` uses, outside the reserved namespace,
+ * for a call it declined at a pending-call limit without starting it: the
+ * consumer's `maxPendingInvocations` (`WCB_REMOTE_PENDING_LIMIT`, the call is
+ * never sent) and the producer's `maxPendingCalls`
+ * (`WCB_REMOTE_SHELL_PENDING_LIMIT`, answered before the Core is touched).
+ * Both limits are on by default since remote 0.13 (1 024 each), and a
+ * server may set `maxPendingCalls` lower. (Same set as the Stripe Shell's.)
+ */
+const PENDING_LIMIT_CODES: ReadonlySet<string> = new Set([
+  PENDING_LIMIT_ERROR_CODE,
+  SHELL_PENDING_LIMIT_ERROR_CODE,
+]);
+
+/**
  * `true` when a rejected RPC failed in the remote layer itself rather than
  * inside a Core command — i.e. the Core never ran `_setError` for it, so no
  * `error` update is coming through the `bind()` mirror.
@@ -57,18 +73,26 @@ const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
  * the errors it synthesizes and reserves the `WC_BINDABLE_` prefix for:
  *   - consumer-only codes raised by `RemoteCoreProxy` before / instead of a
  *     round-trip — `WC_BINDABLE_TIMEOUT`, `_ABORTED`, `_DISPOSED`,
- *     `_TERMINAL_FAILURE`, `_PRE_SYNC_QUEUE_FULL`, `_INVALID_ACK_OPTIONS`,
- *     `_SET_ACK_UNSUPPORTED` (its `CONSUMER_ONLY_CODES`), plus
- *     `_INVALID_JSON_VALUE` for an argument rejected before sending;
+ *     `_TERMINAL_FAILURE`, `_PRE_SYNC_QUEUE_FULL`, `_SYNC_TIMEOUT` (no
+ *     `sync` response within `syncTimeoutMs`), `_INVALID_ACK_OPTIONS`, plus
+ *     `_PROTOCOL_ERROR` for a refused `sync` response or a malformed reply
+ *     and `_INVALID_JSON_VALUE` for an argument rejected before sending;
  *   - codes `RemoteShellProxy` answers with without the Core publishing
  *     anything — `_INVALID_JSON_VALUE` / `_PROTOCOL_ERROR` /
- *     `_UNDECLARED_COMMAND` (rejected before the Core is touched) and
- *     `_INVALID_RETURN_VALUE` (the command succeeded; only its result could
- *     not be sent).
+ *     `_RESERVED_NAME` / `_UNDECLARED_COMMAND` / `_UNDECLARED_INPUT`
+ *     (rejected before the Core is touched) and `_INVALID_RETURN_VALUE` (the
+ *     command succeeded; only its result could not be sent).
  * The exception is `WC_BINDABLE_REMOTE_THROW`: the producer substitutes it
  * when the Core throws an error whose own code is in the reserved namespace,
  * and the consumer substitutes it for a consumer-only code arriving in a
  * `throw` envelope — so it can be a Core failure.
+ *
+ * The pending-call limits added in 0.13 reject with implementation codes
+ * outside that namespace (`PENDING_LIMIT_CODES`: `WCB_REMOTE_PENDING_LIMIT`
+ * on the consumer, `WCB_REMOTE_SHELL_PENDING_LIMIT` from the producer). The
+ * call is declined before the Core is touched, so they answer `true` too.
+ * Settled by observation instead, such a refusal went unreported whenever
+ * another command's publish landed in its window.
  *
  * A `false` here does NOT mean the mirror delivered the failure: an
  * application code (`AccessDenied`, …) or no code at all is a Core failure
@@ -81,9 +105,9 @@ const REMOTE_THROW_CODE = "WC_BINDABLE_REMOTE_THROW";
  */
 function isRemoteLayerFailure(error: unknown): boolean {
   const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === "string"
-    && code.startsWith(PROTOCOL_CODE_PREFIX)
-    && code !== REMOTE_THROW_CODE;
+  if (typeof code !== "string") return false;
+  if (PENDING_LIMIT_CODES.has(code)) return true;
+  return code.startsWith(PROTOCOL_CODE_PREFIX) && code !== REMOTE_THROW_CODE;
 }
 
 /**
@@ -93,14 +117,22 @@ function isRemoteLayerFailure(error: unknown): boolean {
  * structure and names as the Stripe Shell's.)
  */
 interface RemoteSession {
-  /** True once the first `sync` response on this connection has been applied. */
+  /**
+   * True once the `sync` response on this connection has been applied —
+   * or, while it is still being handled, once the proxy has started to send
+   * the calls it held back until then (see `_observeSyncFrames`).
+   */
   synced: boolean;
-  /** True only while the proxy dispatches the values of a `sync` response. */
+  /**
+   * True only while the proxy dispatches what a `sync` response delivers:
+   * the snapshot, then any `update` it held while applying it. Cleared
+   * before the first held call goes out.
+   */
   applyingSync: boolean;
 }
 
 /**
- * Where `S3._remoteErrorSeq` stood when an RPC was sent, and on which
+ * Where `S3._remoteErrorSeq` stood when an RPC was made, and on which
  * connection. See `S3._coreErrorWindow` / `_coreErrorPublishedSince`.
  */
 interface CoreErrorWindow {
@@ -200,7 +232,7 @@ export class S3 extends HTMLElement {
    * i.e. delivered by an `update` frame after the current connection's
    * initial `sync` snapshot was applied (see `_countsAsCorePublish`).
    *
-   * An RPC snapshots it when sent (`_coreErrorWindow`), so on rejection
+   * An RPC snapshots it when made (`_coreErrorWindow`), so on rejection
    * `_coreErrorPublishedSince` lets `_setRpcErrorState` tell "the Core
    * already published this failure" (the counter moved on the same
    * connection: `RemoteShellProxy` forwards the `update` synchronously from
@@ -210,15 +242,17 @@ export class S3 extends HTMLElement {
    * What is NOT counted, and why (same rule as the Stripe Shell's counter):
    * - `null`. The Core clears its slot (`_setError(null)`) at the start of a
    *   command; that is not a reported failure.
-   * - The `sync` snapshot, and any `update` that arrives before it. Both
-   *   describe Core state from BEFORE the producer processed anything this
-   *   connection sent (the producer answers `sync` first, in order), so an
-   *   error they carry is stale for every RPC of this connection —
-   *   including one sent before the snapshot arrived: the input
-   *   `setWithAck`s of `_connectRemote`, or an `upload()` started right
-   *   after connecting (the pre-sync window, see `_observeSyncFrames`).
-   *   Counting them made a stale error look like this RPC's publish, and a
-   *   Core validation rejection — which publishes nothing — went unreported.
+   * - The `sync` snapshot, and the `update`s the proxy delivers with it
+   *   (those it held while applying the snapshot). They describe Core state
+   *   from BEFORE the producer processed anything this connection sent: the
+   *   proxy sends no call until it has applied the snapshot. Yet an RPC can
+   *   take its window before the snapshot arrives — the input `setWithAck`s
+   *   of `_connectRemote`, an `upload()` started right after connecting (the
+   *   pre-sync window, see `_observeSyncFrames`) — so an error they carry
+   *   would look like that RPC's publish. Counting them did exactly that,
+   *   and a Core validation rejection, which publishes nothing, went
+   *   unreported. (An `update` that arrives before the `sync` response never
+   *   reaches the mirror: `@wc-bindable/remote` ≥ 0.12 drops it.)
    *
    * Never reset: a reset could make a pre-reset publish look unseen to a
    * window taken before it. Windows are scoped to their `RemoteSession`
@@ -440,28 +474,41 @@ export class S3 extends HTMLElement {
   }
 
   /**
-   * Wrap a client transport so the Shell can see which frames are the
-   * producer's `sync` snapshot. The proxy dispatches a `sync` response's
-   * values synchronously inside the handler call, so flagging the session
-   * around that one call marks exactly those `bind()` deliveries.
+   * Wrap a client transport so the Shell can see which deliveries are the
+   * producer's `sync` snapshot. `@wc-bindable/remote` (≥ 0.13) handles a
+   * `sync` response synchronously inside the handler call, in this order:
+   * it dispatches the snapshot's values, then the `update`s that arrived
+   * while it did so, then sends the calls made before the response, which
+   * it has held back until now. Flagging the session from the start of that
+   * call until the first of those sends marks exactly the snapshot
+   * deliveries.
    *
    * Why the Shell needs to know: an `error` value carried by `sync` is the
    * Core's state from before the producer processed anything this
-   * connection sent. With the proxy's default (eager) pre-sync behavior the
-   * input `setWithAck`s `_connectRemote` sends, and an `upload()` started
-   * right after connecting, go out BEFORE the snapshot arrives, yet the
-   * producer still answers `sync` first; under `preSyncBehavior: "queue"`
-   * they are sent right after the snapshot is applied. Either way the moment
-   * a command's Core publishes can start is "after the snapshot", which is
-   * what `_countsAsCorePublish` encodes. (Same wrapper as the Stripe
-   * Shell's.)
+   * connection sent. The input `setWithAck`s `_connectRemote` makes, and an
+   * `upload()` started right after connecting, are made before the snapshot
+   * arrives and take their error window then, but go out only after it has
+   * been applied. So the moment a command's Core publish can start is
+   * "after the snapshot", which is what `_countsAsCorePublish` encodes. The
+   * flag is dropped at the first held call, not when the handler returns:
+   * on a transport that delivers the producer's reply synchronously, that
+   * call's publish arrives before the handler returns, and it must count.
+   * (Same wrapper as the Stripe Shell's.)
    *
    * Transparent otherwise: `send` / `onClose` / `dispose` delegate as
    * method calls (so `this` binding inside the transport is preserved).
    */
   private _observeSyncFrames(transport: ClientTransport, session: RemoteSession): ClientTransport {
     const observed: ClientTransport = {
-      send: (message) => transport.send(message),
+      send: (message) => {
+        // A send while a `sync` response is being handled is the first call
+        // the proxy held for it: the snapshot has been dispatched.
+        if (session.applyingSync) {
+          session.applyingSync = false;
+          session.synced = true;
+        }
+        transport.send(message);
+      },
       onMessage: (handler) => transport.onMessage((message) => {
         if (message.type !== "sync") {
           handler(message);
@@ -495,7 +542,7 @@ export class S3 extends HTMLElement {
   }
 
   /**
-   * Snapshot taken when an RPC is sent (see `_remoteErrorSeq`). With an
+   * Snapshot taken when an RPC is made (see `_remoteErrorSeq`). With an
    * in-process Core there is no `bind()` mirror; the window then has no
    * session and `_coreErrorPublishedSince` always answers `false`.
    */
@@ -506,7 +553,7 @@ export class S3 extends HTMLElement {
   /**
    * Whether the remote Core published an `error` on the same connection
    * after `since` was taken. Neither the `sync` snapshot nor an error that
-   * was already there when the RPC was sent counts (see `_remoteErrorSeq`).
+   * was already there when the RPC was made counts (see `_remoteErrorSeq`).
    * If the connection was torn down or replaced in between, the answer is
    * `false`: whatever the old Core published can no longer be paired with
    * the call. (The Stripe Shell's method of the same name returns the
@@ -549,7 +596,7 @@ export class S3 extends HTMLElement {
       this._remoteValues[name] = value;
       if (name === "error" && value != null) {
         // Count a Core publish (see `_remoteErrorSeq` for what is left out:
-        // `null`, the `sync` snapshot, frames before it).
+        // `null`, the `sync` snapshot and the updates delivered with it).
         if (this._countsAsCorePublish(session)) this._remoteErrorSeq++;
         // A non-null remote error — published or synced — supersedes an
         // older local error so `el.error` agrees with the event dispatched
@@ -578,15 +625,15 @@ export class S3 extends HTMLElement {
     // before `_proxy` exists (during upgrade), so the empty-string sync
     // must happen here or not at all.
     //
-    // These acks go out before the `sync` response arrives (the proxy's
-    // default eager pre-sync behavior; the WebSocket transport holds them
-    // until the socket opens), so a socket that never opens rejects all of
-    // them with `WC_BINDABLE_DISPOSED` right after `onFail` reported the
-    // failed connection — `_setRpcErrorState` (not `_setErrorState`) keeps
-    // that to the one event. Being pre-sync is also why a stale `error` in
-    // the snapshot must not count as their Core publish: a Core subclass
-    // whose input setter refuses the value publishes nothing, and its
-    // rejection must still be dispatched (see `_remoteErrorSeq`).
+    // These acks are made before the `sync` response arrives, and the proxy
+    // holds them until it has applied the snapshot. A socket that never
+    // opens therefore rejects all of them with `WC_BINDABLE_DISPOSED` right
+    // after `onFail` reported the failed connection — `_setRpcErrorState`
+    // (not `_setErrorState`) keeps that to the one event. Being made
+    // pre-sync is also why a stale `error` in the snapshot must not count as
+    // their Core publish: a Core subclass whose input setter refuses the
+    // value publishes nothing, and its rejection must still be dispatched
+    // (see `_remoteErrorSeq`).
     const since = this._errorWindow();
     if (this.hasAttribute("bucket")) {
       this._proxy!.setWithAck("bucket", this.bucket).catch((e: unknown) => this._setRpcErrorState(e, since));
@@ -1092,18 +1139,18 @@ export class S3 extends HTMLElement {
    *    it is dispatched — ahead of the command's `throw` on the FIFO
    *    channel — so the mirror has dispatched it before this catch runs:
    *    the Core published a non-null `error` on this connection since the
-   *    RPC was sent (`_coreErrorPublishedSince`) → stay silent (dispatching
+   *    RPC was made (`_coreErrorPublishedSince`) → stay silent (dispatching
    *    again broke the one-failure-one-event contract). Only an `update`
-   *    applied after the connection's initial `sync` counts: the snapshot,
-   *    and anything before it, predates every RPC of the connection — an
-   *    RPC sent before the snapshot arrived included (see `_remoteErrorSeq`).
+   *    applied after the connection's initial `sync` counts: the snapshot
+   *    predates every RPC of the connection — one made before the snapshot
+   *    arrived included (see `_remoteErrorSeq`).
    * 4. Nothing was published: the Core rejected without publishing — an
    *    argument / state validation throw (`raiseError`: no bucket, key
    *    mismatch, no active upload; a Core subclass's input setter refusing
    *    a `setWithAck` value) or a superseded generation → dispatch.
    *    Deferring to the mirror here is what used to make these failures as
    *    silent as step 2 describes — and so did counting a stale error that
-   *    the initial `sync` delivered after a pre-sync RPC was sent.
+   *    the initial `sync` delivered after a pre-sync RPC was made.
    *
    * With an in-process Core there is no `bind()` mirror, no session and no
    * WebSocket, so steps 1 and 3 never apply and every failure is dispatched

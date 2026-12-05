@@ -20,7 +20,8 @@ npm run dev                # ws://localhost:8080/s3-uploader
 > `@csbc-dev/s3-uploader` is referenced as `file:../..`. Run `npm install` and
 > `npm run build` in the repo root once first so `dist/` exists.
 
-Requires Node 20.12+ (uses `node --env-file-if-exists`).
+Requires Node 22+ (`@wc-bindable/remote` 0.13 and later declare `engines.node >=22`; the
+scripts also use `node --env-file-if-exists`, available since 20.12).
 
 ## Configuration
 

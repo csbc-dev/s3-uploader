@@ -1,6 +1,12 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { S3 } from "../src/components/S3";
-import type { ClientMessage, ClientTransport, ServerMessage } from "@wc-bindable/remote";
+import { S3Core } from "../src/core/S3Core";
+import {
+  buildDeclarationFingerprint,
+  type ClientMessage,
+  type ClientTransport,
+  type ServerMessage,
+} from "@wc-bindable/remote";
 
 /**
  * Records every ClientMessage sent by the Shell so tests can assert which
@@ -8,6 +14,12 @@ import type { ClientMessage, ClientTransport, ServerMessage } from "@wc-bindable
  * with empty values so the proxy initializes without any pre-seeded state —
  * the point of these tests is strictly the Shell's upstream `set` messages,
  * not the bind callback.
+ *
+ * The reply carries the wire baseline (all three capabilities and the
+ * declaration fingerprint): `@wc-bindable/remote` ≥ 0.12 refuses a `sync`
+ * response without it and rejects the calls it was holding — and since 0.11
+ * the Shell's connect-time `setWithAck`s are such held calls, sent only once
+ * the response has been accepted.
  */
 class RecordingTransport implements ClientTransport {
   sent: ClientMessage[] = [];
@@ -18,7 +30,12 @@ class RecordingTransport implements ClientTransport {
     // Auto-respond to the proxy's initial "sync" so the handshake resolves.
     if (message.type === "sync") {
       queueMicrotask(() => {
-        this._onMessage?.({ type: "sync", values: {}, capabilities: { setAck: true } });
+        this._onMessage?.({
+          type: "sync",
+          values: {},
+          capabilities: { setAck: true, undefinedProperties: true, getterFailures: true },
+          declarationFingerprint: buildDeclarationFingerprint(S3Core.wcBindable),
+        });
       });
     } else if (message.type === "set" && message.id) {
       // Ack every setWithAck; the Shell relies on the promise to surface
