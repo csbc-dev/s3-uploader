@@ -215,11 +215,19 @@ export class S3Callback extends HTMLElement {
     }
   }
 
+  /**
+   * Report a failure of the callback itself: the module did not load, has no
+   * default function, or the function threw / rejected. Goes to the console
+   * unless a listener calls `preventDefault()` — a callback that fails would
+   * otherwise look exactly like one that was never called.
+   */
   private _dispatchLocalError(error: Error): void {
-    this.dispatchEvent(new CustomEvent("s3-callback:error", {
+    const unhandled = this.dispatchEvent(new CustomEvent("s3-callback:error", {
       detail: error,
       bubbles: true,
+      cancelable: true,
     }));
+    if (unhandled) console.error("[@csbc-dev/s3-uploader] <s3-callback> failed:", error);
   }
 
   private _attach(): void {

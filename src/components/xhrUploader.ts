@@ -15,13 +15,15 @@ import { PutHttpError, MissingEtagError } from "../retry.js";
  *   - Plain `Error("network error during PUT.")` on transport failure —
  *     retriable (defaultPutRetryPolicy) unless the caller has already set
  *     its abort flag.
+ *   - Plain `Error("no progress for … ms during PUT.")` when `stallTimeoutMs`
+ *     is set and that long passes without a sign of life — retriable.
  *   - Plain `Error("upload aborted.")` on explicit XHR abort — the retry
- *     loop polls its `isAborted` callback and bails without retrying.
+ *     loop sees its abort signal and bails without sleeping or retrying.
  *
  * `xhrs` is the live Set the Shell uses to cancel in-flight XHRs via
  * `_cancelXhrs()`. Registering against a shared Set keeps the Shell's
  * abort-all-XHRs semantics intact without exposing the Set as a singleton:
- * each `S3` instance has its own Set, each XHR is added on creation and
+ * each upload run has its own Set, each XHR is added on creation and
  * removed on terminal callback (load/error/abort), and the Shell can reach
  * in to `.abort()` every entry when its own `abort()` fires.
  *
@@ -36,9 +38,20 @@ export function doPutOnce(
   xhrs: Set<XMLHttpRequest>,
   onProgress?: (loaded: number, total: number) => void,
   onLoad?: () => void,
+  stallTimeoutMs: number = 0,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    // Stall watchdog. `xhr.timeout` would cap the whole transfer, which a slow
+    // but healthy link legitimately exceeds; this one restarts on every sign of
+    // life, the wait for the response after the last byte included.
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let stalled = false;
+    const alive = (): void => {
+      if (stallTimeoutMs <= 0) return;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => { stalled = true; xhr.abort(); }, stallTimeoutMs);
+    };
     // `xhr.open()` and `setRequestHeader()` can synchronously throw:
     // `open` on malformed URLs / disallowed methods, `setRequestHeader` on
     // forbidden header names (`Host`, `Cookie`, etc. per Fetch spec §5). If
@@ -61,12 +74,14 @@ export function doPutOnce(
       return;
     }
     xhrs.add(xhr);
-    if (onProgress) {
+    if (onProgress || stallTimeoutMs > 0) {
       xhr.upload.addEventListener("progress", (ev: ProgressEvent) => {
-        if (ev.lengthComputable) onProgress(ev.loaded, ev.total);
+        alive();
+        if (onProgress && ev.lengthComputable) onProgress(ev.loaded, ev.total);
       });
     }
     xhr.addEventListener("load", () => {
+      clearTimeout(stallTimer);
       xhrs.delete(xhr);
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = xhr.getResponseHeader("ETag");
@@ -95,14 +110,20 @@ export function doPutOnce(
       }
     });
     xhr.addEventListener("error", () => {
+      clearTimeout(stallTimer);
       xhrs.delete(xhr);
       reject(new Error("[@csbc-dev/s3-uploader] network error during PUT."));
     });
     xhr.addEventListener("abort", () => {
+      clearTimeout(stallTimer);
       xhrs.delete(xhr);
+      if (stalled) {
+        reject(new Error(`[@csbc-dev/s3-uploader] no progress for ${stallTimeoutMs} ms during PUT.`));
+        return;
+      }
       // Marked non-retriable by the retry policy via the abort signal check
       // — defaultPutRetryPolicy still returns true for plain Errors, but
-      // retryWithBackoff polls isAborted() before sleeping and after waking,
+      // retryWithBackoff looks at the signal before sleeping and after waking,
       // so the loop bails out without another attempt.
       reject(new Error("[@csbc-dev/s3-uploader] upload aborted."));
     });
@@ -117,8 +138,10 @@ export function doPutOnce(
     // Set grows monotonically under repeated failures. Remove from the Set
     // and reject the promise symmetrically with the error / abort listeners.
     try {
+      alive();
       xhr.send(body);
     } catch (e: unknown) {
+      clearTimeout(stallTimer);
       xhrs.delete(xhr);
       reject(e instanceof Error ? e : new Error(String(e)));
     }

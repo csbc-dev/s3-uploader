@@ -4,7 +4,10 @@ import {
   S3ObjectMetadata, S3Progress, PostProcessHook, PostProcessContext, PostProcessOptions,
   MultipartInit, MultipartPartUrl, MultipartPart,
 } from "../types.js";
-import type { SerializedError } from "../types.js";
+import type {
+  SerializedError, S3CoreOptions, S3ClientAccess, S3RestrictedInput, S3RestrictedCommand,
+} from "../types.js";
+import { resolveObjectKey } from "../objectKey.js";
 import { normaliseError, toError, toSerializedError } from "../normaliseError.js";
 
 /** S3 minimum part size (5 MiB) — last part is exempt. */
@@ -13,6 +16,16 @@ const S3_MIN_PART_SIZE = 5 * 1024 * 1024;
 const S3_MAX_PARTS = 10000;
 /** Default part size: 8 MiB. Auto-scaled upward to fit S3_MAX_PARTS. */
 const DEFAULT_PART_SIZE = 8 * 1024 * 1024;
+/**
+ * How many part URLs `requestMultipartUpload` signs and returns. The result is
+ * one WebSocket frame, and `@wc-bindable/remote` drops an inbound frame above
+ * 1 MiB — silently for the caller, which then waits forever. A part costs about
+ * 600 bytes with long-term credentials and 2 KB with a session token, plus up
+ * to 3 KB for a long key in percent-encoding, so 100 stay well below the limit
+ * in every case. The Shell signs the rest with `signMultipartPart`, each when
+ * its turn comes.
+ */
+const INITIAL_SIGNED_PARTS = 100;
 
 /**
  * Compute a part size that:
@@ -88,6 +101,7 @@ function wireSafePresign<T extends PresignedUpload | PresignedDownload>(presigne
 const CORE_PROPERTY_NAMES = [
   "url",
   "key",
+  "objectKey",
   "etag",
   "progress",
   "loading",
@@ -96,21 +110,29 @@ const CORE_PROPERTY_NAMES = [
   "metadata",
 ] as const;
 
-/** Names of Core inputs (client-writable via wcBindable). */
-const CORE_INPUT_NAMES = ["bucket", "prefix", "contentType"] as const;
+/**
+ * Names of the inputs a browser may set by default. `bucket` and `prefix` are
+ * NOT among them: they decide whose files a connection can reach, and a value
+ * the server seeded must not be replaceable by the client it is meant to
+ * confine. `S3Core.withClientAccess` opens them deliberately.
+ */
+const CORE_INPUT_NAMES = ["contentType"] as const;
+const RESTRICTED_INPUT_NAMES: readonly S3RestrictedInput[] = ["bucket", "prefix"];
 
 /**
  * Names of the async / sync commands Core exposes over wc-bindable.
  * `async` is explicit per command (not derived from name) because
  * `reportProgress` and `abort` are intentionally sync and a generic name
  * convention would either mis-flag them or force inconsistent naming.
+ *
+ * These are what the Shell needs to run an upload. `requestDownload` and
+ * `deleteObject` act on any key the caller names, the Shell never calls them,
+ * and so they are server-side methods unless `withClientAccess` opens them.
  */
 const CORE_COMMANDS = [
   { name: "requestUpload", async: true },
   { name: "reportProgress" },
   { name: "complete", async: true },
-  { name: "requestDownload", async: true },
-  { name: "deleteObject", async: true },
   { name: "abort" },
   { name: "requestMultipartUpload", async: true },
   { name: "signMultipartPart", async: true },
@@ -118,7 +140,9 @@ const CORE_COMMANDS = [
   { name: "abortMultipart", async: true },
 ] as const satisfies ReadonlyArray<{ readonly name: string; readonly async?: boolean }>;
 
-function buildCoreWcBindable(): IWcBindable {
+const RESTRICTED_COMMAND_NAMES: readonly S3RestrictedCommand[] = ["requestDownload", "deleteObject"];
+
+function buildCoreWcBindable(access: S3ClientAccess = {}): IWcBindable {
   return {
     protocol: "wc-bindable",
     version: 1,
@@ -128,10 +152,24 @@ function buildCoreWcBindable(): IWcBindable {
       // DOM convention for errors (not "error-changed").
       { name: "error", event: "s3-uploader:error" },
     ],
-    inputs: CORE_INPUT_NAMES.map(name => ({ name })),
-    commands: CORE_COMMANDS.map(c => ({ ...c })),
+    inputs: [...CORE_INPUT_NAMES, ...(access.inputs ?? [])].map(name => ({ name })),
+    commands: [
+      ...CORE_COMMANDS.map(c => ({ ...c })),
+      ...(access.commands ?? []).map(name => ({ name, async: true })),
+    ],
   };
 }
+
+/**
+ * The widest surface a server can open. The Shell builds its proxy from this,
+ * so that a `bucket` / `prefix` attribute reaches the server and is accepted
+ * or refused THERE; it is not a statement about what any server allows.
+ * @internal
+ */
+export const S3_FULL_CLIENT_DECLARATION: IWcBindable = buildCoreWcBindable({
+  inputs: RESTRICTED_INPUT_NAMES,
+  commands: RESTRICTED_COMMAND_NAMES,
+});
 
 /**
  * Headless S3 blob-store core.
@@ -147,14 +185,45 @@ function buildCoreWcBindable(): IWcBindable {
 export class S3Core extends EventTarget {
   static wcBindable: IWcBindable = buildCoreWcBindable();
 
+  /**
+   * A Core class that also lets the browser set `bucket` / `prefix` or invoke
+   * `requestDownload` / `deleteObject`:
+   *
+   * ```ts
+   * const OpenCore = S3Core.withClientAccess({ inputs: ["prefix"] });
+   * const core = new OpenCore(provider);
+   * ```
+   *
+   * `RemoteShellProxy` accepts exactly what the class declares, so this is the
+   * whole switch. Everything opened here is under the control of whoever holds
+   * the connection: with `prefix` open a client can read, overwrite and delete
+   * under any prefix the credentials reach, whatever the server seeded.
+   */
+  static withClientAccess(access: S3ClientAccess): typeof S3Core {
+    for (const name of access.inputs ?? []) {
+      if (!RESTRICTED_INPUT_NAMES.includes(name)) raiseError(`withClientAccess(): unknown input "${name}".`);
+    }
+    for (const name of access.commands ?? []) {
+      if (!RESTRICTED_COMMAND_NAMES.includes(name)) raiseError(`withClientAccess(): unknown command "${name}".`);
+    }
+    return class S3CoreWithClientAccess extends this {
+      static override wcBindable: IWcBindable = buildCoreWcBindable({
+        inputs: [...new Set(access.inputs ?? [])],
+        commands: [...new Set(access.commands ?? [])],
+      });
+    };
+  }
+
   private _target: EventTarget;
   private _provider: IS3Provider;
+  private _verifyObject: boolean;
   private _bucket: string = "";
   private _prefix: string = "";
   private _contentType: string = "";
 
   private _url: string = "";
   private _key: string = "";
+  private _objectKey: string = "";
   private _etag: string = "";
   private _progress: S3Progress = { loaded: 0, total: 0, phase: "idle" };
   private _loading: boolean = false;
@@ -217,7 +286,21 @@ export class S3Core extends EventTarget {
      */
     size: number;
     contentType?: string;
+    /** How many parts make up the object; a completion must bring all of them. */
+    partCount: number;
+    /**
+     * Set once S3 has merged the parts. The uploadId is spent then, so a later
+     * `abort()` (or a new request) must not send an abortMultipart for it.
+     */
+    merged?: boolean;
   } | null = null;
+  /**
+   * Generation whose `complete()` / `completeMultipart()` is running, or
+   * `null`. The snapshot stays in place until the hooks are done, so without
+   * this a second completion of the same upload — a duplicated or hostile RPC —
+   * would pass validation and run every hook again.
+   */
+  private _finalizing: number | null = null;
   /**
    * Active single-PUT upload state. Same snapshot rationale as `_multipart`:
    * `complete()` consults this so the post-process hook sees the bucket the
@@ -240,9 +323,13 @@ export class S3Core extends EventTarget {
     contentType?: string;
   } | null = null;
 
-  constructor(provider: IS3Provider, target?: EventTarget) {
+  constructor(provider: IS3Provider, target?: EventTarget, options: S3CoreOptions = {}) {
     super();
     if (!provider) raiseError("provider is required.");
+    this._verifyObject = options.verifyObject === true;
+    if (this._verifyObject && typeof provider.headObject !== "function") {
+      raiseError("verifyObject needs a provider that implements headObject().");
+    }
     this._provider = provider;
     this._target = target ?? this;
   }
@@ -261,7 +348,10 @@ export class S3Core extends EventTarget {
   // --- Output state ---
 
   get url(): string { return this._url; }
+  /** The key as requested — without the prefix. Commands take this form. */
   get key(): string { return this._key; }
+  /** Where the object is stored: prefix and key. */
+  get objectKey(): string { return this._objectKey; }
   get etag(): string { return this._etag; }
   get progress(): S3Progress { return { ...this._progress }; }
   get loading(): boolean { return this._loading; }
@@ -364,9 +454,15 @@ export class S3Core extends EventTarget {
     this._target.dispatchEvent(new CustomEvent("s3-uploader:url-changed", { detail: url, bubbles: true }));
   }
 
-  private _setKey(key: string): void {
+  private _setKey(key: string, objectKey: string): void {
     this._key = key;
+    this._objectKey = objectKey;
     this._target.dispatchEvent(new CustomEvent("s3-uploader:key-changed", { detail: key, bubbles: true }));
+    this._target.dispatchEvent(new CustomEvent("s3-uploader:objectKey-changed", { detail: objectKey, bubbles: true }));
+  }
+
+  private _resolveObjectKey(key: string, opts: S3RequestOptions): string {
+    return this._provider.resolveKey ? this._provider.resolveKey(key, opts) : resolveObjectKey(key, opts.prefix);
   }
 
   private _setEtag(etag: string): void {
@@ -529,6 +625,7 @@ export class S3Core extends EventTarget {
     const mp = this._multipart;
     if (!mp) return;
     this._multipart = null;
+    if (mp.merged) return;
     this._fireAndForgetAbortMultipart(
       mp.key, mp.uploadId, mp.options, "prior-multipart",
     );
@@ -596,7 +693,9 @@ export class S3Core extends EventTarget {
     // contract every other early validation in this method already follows.
     const opts = this._baseRequestOptions({
       contentType: contentType || this._contentType || undefined,
+      ...(size === undefined ? {} : { size }),
     });
+    const objectKey = this._resolveObjectKey(key, opts);
     // Cancel any leftover multipart from a previous request before bumping
     // the generation — otherwise the orphan uploadId becomes unreachable.
     this._abortPriorMultipart();
@@ -617,8 +716,11 @@ export class S3Core extends EventTarget {
     this._setLoading(true);
     this._setUploading(false);
     this._setCompleted(false);
+    // The previous run's GET URL goes with its etag: left standing, a run that
+    // then fails would show the old file's link next to the new file's key.
+    if (this._url) this._setUrl("");
     this._setEtag("");
-    this._setKey(key);
+    this._setKey(key, objectKey);
     this._setMetadata(buildMetadata(size, contentType || this._contentType || undefined));
     this._setProgress({ loaded: 0, total: size ?? 0, phase: "signing" });
     try {
@@ -627,12 +729,10 @@ export class S3Core extends EventTarget {
       const presigned = wireSafePresign(await this._provider.presignUpload(key, opts));
       // Superseded by a newer request while we awaited the presign. Bail
       // without touching `_singleUpload`, `_uploading`, or progress — the
-      // newer request owns those slots now. Still return the presigned URL
-      // so the original awaiting caller can decide what to do (typically the
-      // Shell will see its own generation check fire and discard).
-      if (gen !== this._generation) {
-        return presigned;
-      }
+      // newer request owns those slots now. Reject rather than hand out a
+      // URL for an upload that no `complete()` can finish any more — the same
+      // answer requestMultipartUpload gives.
+      if (gen !== this._generation) raiseError("requestUpload superseded.");
       // Capture the snapshot only after presign succeeds, so a failed presign
       // does not leave a stale slot that complete() would later consume.
       // Stash the key so completion can validate against the upload's
@@ -676,11 +776,35 @@ export class S3Core extends EventTarget {
   }
 
   /**
+   * The values the post-process hooks see. By default what the browser
+   * reported; with `verifyObject`, what S3 says about the stored object, after
+   * checking that it exists and has the declared size.
+   */
+  private async _buildHookContext(
+    key: string,
+    opts: S3RequestOptions,
+    reported: { etag?: string; size?: number; contentType?: string },
+  ): Promise<PostProcessContext> {
+    const base = { bucket: opts.bucket, key, objectKey: this._resolveObjectKey(key, opts) };
+    if (!this._verifyObject) return { ...base, ...reported };
+    const head = await this._provider.headObject!(key, opts);
+    if (reported.size !== undefined && head.size !== reported.size) {
+      raiseError(`stored object has ${head.size} bytes, but ${reported.size} were declared.`);
+    }
+    return { ...base, etag: head.etag ?? reported.etag, size: head.size, contentType: head.contentType };
+  }
+
+  /**
    * Run the registered post-process chain with `complete()` /
    * `completeMultipart()` fatal/non-fatal semantics. Throws on the first
    * fatal hook failure, returning `true` for "continue finalization" and
    * `false` when the caller should short-circuit (a stale generation has
    * been detected). Extracted so both finalizers share one implementation.
+   *
+   * An abort while the chain runs does not cut it short. The object is in the
+   * bucket by then, and stopping between two hooks would leave the bookkeeping
+   * half done (scanned but not in the DB). Only the publishing that would
+   * follow is dropped.
    */
   private async _runPostProcessHooks(ctx: PostProcessContext, gen: number): Promise<boolean> {
     // Snapshot the hook list before iterating. A hook can legitimately mutate
@@ -808,6 +932,7 @@ export class S3Core extends EventTarget {
     const snapshot = this._singleUpload;
     const expectedKey = snapshot ? snapshot.key : this._key;
     if (key !== expectedKey) raiseError(`complete() key mismatch: expected ${expectedKey}, got ${key}.`);
+    if (this._finalizing === gen) raiseError("complete() is already running for this upload.");
     // Use the snapshot taken at requestUpload time so the post-process hook
     // and download presign target the bucket/prefix the bytes actually live
     // at, even if `this.bucket`/`this.prefix` were mutated mid-flight.
@@ -818,9 +943,9 @@ export class S3Core extends EventTarget {
     // distinction is the failure path: when a post-process hook throws, the
     // `completing`-phase progress is left in place on purpose — it records
     // that the upload itself succeeded and the failure happened during
-    // finalization, which the `error` signal then qualifies. It is not reset
-    // to `idle` because the bytes are on S3 and a retry of `complete()` (not a
-    // fresh upload) is the correct recovery.
+    // finalization, which the `error` signal then qualifies. `complete()`
+    // cannot be called again for that upload (the session ends here); the
+    // recovery is a fresh upload, or a server-side job over the retained object.
     //
     // Note the `completing` progress is emitted here, before the post-process
     // stale check below. A `complete()` that lost its generation (a newer
@@ -829,6 +954,7 @@ export class S3Core extends EventTarget {
     // consistent with the "the new generation owns the slot" model: the stale
     // call observes the world as of its own generation, and the newer
     // generation's own progress events immediately overwrite the flash.
+    this._finalizing = gen;
     this._cancelFlush();
     // PUT has returned successfully, so the uploading phase is "100% done".
     // Snap loaded and total to the same value so the progress bar lands at
@@ -839,19 +965,18 @@ export class S3Core extends EventTarget {
     this._setProgress({ loaded: finalTotal, total: finalTotal, phase: "completing" });
     if (etag) this._setEtag(etag);
 
-    const ctx: PostProcessContext = {
-      bucket: opts.bucket,
-      key,
+    // Read from the snapshot, not `this._metadata`. `deleteObject(key)`
+    // clears `_metadata` when its key matches — so an in-flight upload
+    // racing a same-key delete would otherwise hand `undefined` to the
+    // post-process hook even though the upload itself succeeded.
+    const reported = {
       etag,
-      // Read from the snapshot, not `this._metadata`. `deleteObject(key)`
-      // clears `_metadata` when its key matches — so an in-flight upload
-      // racing a same-key delete would otherwise hand `undefined` to the
-      // post-process hook even though the upload itself succeeded.
       size: snapshot?.size ?? this._metadata?.size,
       contentType: snapshot?.contentType ?? this._metadata?.contentType,
     };
 
     try {
+      const ctx = await this._buildHookContext(key, opts, reported);
       // Hooks run sequentially; fatal hooks abort the rest so the caller sees
       // the first error rather than a Promise.all aggregate. Non-fatal hooks
       // (`{ fatal: false }`) survive their own throw — failure is surfaced via
@@ -859,8 +984,10 @@ export class S3Core extends EventTarget {
       // audit / notification / telemetry hooks that must not invalidate the
       // upload because their sink is degraded.
       const stillCurrent = await this._runPostProcessHooks(ctx, gen);
-      // Stale completion (e.g. user kicked off a new upload mid-hook).
-      if (!stillCurrent) return "";
+      // Stale completion (an abort, or a new upload kicked off mid-hook). The
+      // hooks have run, but this upload is no longer the one being reported.
+      // Reject: resolving would tell the caller an aborted upload succeeded.
+      if (!stillCurrent) raiseError("complete() superseded.");
       const download = await this._provider.presignDownload(key, opts);
       this._setUrl(download.url);
       // Fall back to the `completing`-phase total, not 0, so a `requestUpload`
@@ -891,6 +1018,7 @@ export class S3Core extends EventTarget {
       // avoids the race where a newer `requestUpload` has already populated
       // `_singleUpload` before a slow hook on this completion returns.
       if (gen === this._generation) this._singleUpload = null;
+      if (this._finalizing === gen) this._finalizing = null;
     }
   }
 
@@ -915,9 +1043,10 @@ export class S3Core extends EventTarget {
     const gen = this._generation;
     this._setError(null);
     try {
-      const result = wireSafePresign(await this._provider.presignDownload(key, this._baseRequestOptions()));
+      const opts = this._baseRequestOptions();
+      const result = wireSafePresign(await this._provider.presignDownload(key, opts));
       if (gen === this._generation) {
-        this._setKey(key);
+        this._setKey(key, this._resolveObjectKey(key, opts));
         this._setUrl(result.url);
       }
       return result;
@@ -1050,7 +1179,7 @@ export class S3Core extends EventTarget {
     if (this._etag) this._setEtag("");
     if (this._metadata) this._setMetadata(null);
     this._setProgress({ loaded: 0, total: 0, phase: "idle" });
-    if (mp) {
+    if (mp && !mp.merged) {
       // Use the captured key + options, not the current ones — the caller may
       // have already mutated `this.bucket`/`this.prefix` since init.
       //
@@ -1070,9 +1199,10 @@ export class S3Core extends EventTarget {
   // --- Multipart upload commands ---
 
   /**
-   * Initiate an S3 multipart upload and pre-sign every PUT URL the browser
-   * will need. Resolves with the uploadId, partSize, and the array of
-   * presigned part URLs (with their byte ranges into the source blob).
+   * Initiate an S3 multipart upload and pre-sign the PUT URLs the browser
+   * needs first. Resolves with the uploadId, partSize, partCount, and presigned
+   * URLs (with their byte ranges into the source blob) for at most
+   * `INITIAL_SIGNED_PARTS` parts; `signMultipartPart` signs the others.
    *
    * The Shell uses this in place of `requestUpload` when the file is larger
    * than its multipart-threshold.
@@ -1085,13 +1215,18 @@ export class S3Core extends EventTarget {
   ): Promise<MultipartInit> {
     if (!key) raiseError("key is required.");
     if (!Number.isFinite(size) || size <= 0) raiseError(`size must be a positive number, got ${size}.`);
+    if (partSize !== undefined && (!Number.isFinite(partSize) || partSize <= 0)) {
+      raiseError(`partSize must be a positive number, got ${partSize}.`);
+    }
     // Resolve request options BEFORE mutating observable state, mirroring
     // `requestUpload`. A missing-bucket sync throw from `_baseRequestOptions()`
     // here would otherwise leave `loading=true` published with key / metadata
     // / progress already mutated, even though no presign was ever attempted.
     const opts = this._baseRequestOptions({
       contentType: contentType || this._contentType || undefined,
+      size,
     });
+    const objectKey = this._resolveObjectKey(key, opts);
     // Same prior-multipart cleanup as requestUpload.
     this._abortPriorMultipart();
     // And drop any stale single-PUT snapshot — we are switching upload modes.
@@ -1102,8 +1237,9 @@ export class S3Core extends EventTarget {
     this._setLoading(true);
     this._setUploading(false);
     this._setCompleted(false);
+    if (this._url) this._setUrl("");
     this._setEtag("");
-    this._setKey(key);
+    this._setKey(key, objectKey);
     this._setMetadata(buildMetadata(size, contentType || this._contentType || undefined));
     this._setProgress({ loaded: 0, total: size, phase: "signing" });
     const effectivePartSize = computePartSize(size, partSize);
@@ -1139,12 +1275,12 @@ export class S3Core extends EventTarget {
 
     const parts: MultipartPartUrl[] = [];
     try {
-      for (let i = 0; i < partCount; i++) {
+      for (let i = 0; i < Math.min(partCount, INITIAL_SIGNED_PARTS); i++) {
         const partNumber = i + 1;
         const start = i * effectivePartSize;
         const end = Math.min(start + effectivePartSize, size);
         const presigned = wireSafePresign(await this._provider.presignPart(key, uploadId, partNumber, opts));
-        // Per-part generation check: a large multipart can take many awaits
+        // Per-part generation check: the loop takes many awaits
         // to sign, and a racing newer request (requestUpload,
         // requestMultipartUpload, abort) can easily fire mid-loop. Without
         // this check we would keep signing parts for an abandoned upload
@@ -1205,17 +1341,19 @@ export class S3Core extends EventTarget {
       options: opts,
       size,
       contentType: contentType || this._contentType || undefined,
+      partCount,
     };
     this._setUploading(true);
     this._setProgress({ loaded: 0, total: size, phase: "uploading" });
-    return { uploadId, partSize: effectivePartSize, parts, key };
+    return { uploadId, partSize: effectivePartSize, partCount, parts, key };
   }
 
   /**
-   * Re-presign a single part URL for an already-initiated multipart upload.
-   * Used by the Shell to refresh near-expiry part URLs during long uploads,
-   * so a large file that runs past the initial presign window (default 900 s)
-   * does not fail the tail parts with 403. Uses the snapshotted options from
+   * Presign a single part URL for an already-initiated multipart upload.
+   * Used by the Shell for every part `requestMultipartUpload` did not sign, and
+   * to refresh near-expiry URLs during long uploads, so a large file that runs
+   * past the initial presign window (default 900 s) does not fail the tail
+   * parts with 403. Uses the snapshotted options from
    * init time, so the re-signed URL targets the same bucket/prefix as the
    * original — mutating `this.bucket` / `this.prefix` between init and
    * re-sign does not misroute the PUT.
@@ -1227,6 +1365,9 @@ export class S3Core extends EventTarget {
     if (!mp) raiseError("signMultipartPart() called without an active multipart upload.");
     if (mp.uploadId !== uploadId) raiseError("signMultipartPart() uploadId mismatch.");
     if (mp.key !== key) raiseError(`signMultipartPart() key mismatch: expected ${mp.key}, got ${key}.`);
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > mp.partCount) {
+      raiseError(`signMultipartPart() partNumber must be an integer in [1, ${mp.partCount}], got ${partNumber}.`);
+    }
     // No `_setError` here (a failed re-sign is reported by the Shell, which
     // owns the part PUT and its retry), but the value / rejection still
     // crosses the wire: same normalisation as `requestUpload`.
@@ -1251,6 +1392,7 @@ export class S3Core extends EventTarget {
     // if a download was issued mid-upload. Symmetric with signMultipartPart
     // above, which already uses the snapshot.
     if (key !== this._multipart.key) raiseError(`completeMultipart() key mismatch: expected ${this._multipart.key}, got ${key}.`);
+    if (this._finalizing === gen) raiseError("completeMultipart() is already running for this upload.");
     if (!Array.isArray(parts) || parts.length === 0) raiseError("parts must be a non-empty array.");
     // Structural validation before handing off to S3. Previously we deferred
     // everything below "is it an array" to the server, which meant a mis-
@@ -1278,6 +1420,13 @@ export class S3Core extends EventTarget {
         raiseError(`parts[${i}].etag must be a non-empty string.`);
       }
     }
+    // S3 merges whatever list it is given: a list with a part missing becomes a
+    // shorter object and a success. A client that does not know `partCount`
+    // (an `<s3-uploader>` older than this Core) sends only the parts whose
+    // URLs it received, so this is what stands between it and a truncated file.
+    if (parts.length !== this._multipart.partCount) {
+      raiseError(`completeMultipart() expected ${this._multipart.partCount} parts, got ${parts.length}.`);
+    }
     // Capture the snapshot before the await — this._multipart is null'd out
     // partway through, and we still need bucket/prefix for the GET presign at
     // the end. Using `this._baseRequestOptions()` here would silently switch
@@ -1285,9 +1434,11 @@ export class S3Core extends EventTarget {
     // are captured for the same reason we snapshot bucket/prefix: a mid-
     // upload `deleteObject()` on this key would null `this._metadata`, so
     // the post-process ctx built below must not depend on it.
-    const mpOptions = this._multipart.options;
-    const mpSize = this._multipart.size;
-    const mpContentType = this._multipart.contentType;
+    const session = this._multipart;
+    const mpOptions = session.options;
+    const mpSize = session.size;
+    const mpContentType = session.contentType;
+    this._finalizing = gen;
     this._cancelFlush();
     // Snap progress to 100% at the start of the completing phase — see the
     // matching comment in `complete()` for why loaded/total land on the same
@@ -1309,24 +1460,22 @@ export class S3Core extends EventTarget {
         this._fireAndForgetAbortMultipart(key, uploadId, mpOptions, "complete-failure");
         throw e;
       }
-      if (etag) this._setEtag(etag);
+      session.merged = true;
+      // A newer request owns the observable slots if it superseded this one
+      // while S3 was merging.
+      if (etag && gen === this._generation) this._setEtag(etag);
 
-      const ctx: PostProcessContext = {
-        // bucket reflects the upload's true destination, not the current input.
-        bucket: mpOptions.bucket,
-        key,
-        etag,
-        // Read from the snapshot for the same reason `bucket` does: a mid-
-        // upload `deleteObject(key)` clears `this._metadata`, and we want the
-        // post-process ctx to always reflect the upload that actually happened.
-        size: mpSize,
-        contentType: mpContentType,
-      };
+      // Read from the snapshot for the same reason `bucket` is: a mid-upload
+      // `deleteObject(key)` clears `this._metadata`, and we want the
+      // post-process ctx to always reflect the upload that actually happened.
+      const ctx = await this._buildHookContext(key, mpOptions, {
+        etag, size: mpSize, contentType: mpContentType,
+      });
 
       // Fatal/non-fatal semantics match `complete()` — see the comment on
       // `_runPostProcessHooks`. Keep the two finalizers in lockstep.
       const stillCurrent = await this._runPostProcessHooks(ctx, gen);
-      if (!stillCurrent) return "";
+      if (!stillCurrent) raiseError("completeMultipart() superseded.");
       // The download must point at the path the bytes actually live at.
       const download = await this._provider.presignDownload(key, mpOptions);
       this._setUrl(download.url);
@@ -1358,6 +1507,7 @@ export class S3Core extends EventTarget {
       // has already installed its own `_multipart` does not get its slot
       // cleared by this older completion unwinding.
       if (gen === this._generation) this._multipart = null;
+      if (this._finalizing === gen) this._finalizing = null;
     }
   }
 

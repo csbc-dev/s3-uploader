@@ -10,8 +10,10 @@ export interface RetryOptions {
   maxRetries: number;
   /** Whether an error should trigger another attempt. */
   isRetriable: (error: unknown, attempt: number) => boolean;
-  /** Polled before each attempt and after each backoff sleep. Stops the loop. */
+  /** Polled before each attempt and around each backoff sleep. Stops the loop. */
   isAborted?: () => boolean;
+  /** Stops the loop like `isAborted`, and also cuts a backoff sleep short. */
+  signal?: AbortSignal;
   /** Initial backoff delay in ms. Doubles each attempt up to `maxDelayMs`. */
   baseDelayMs?: number;
   /** Cap on a single backoff sleep. */
@@ -23,6 +25,16 @@ export interface RetryOptions {
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+
+/** Resolve when `sleeping` does, or as soon as `signal` aborts. */
+function sleepUnlessAborted(sleeping: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return sleeping;
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    sleeping.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
 
 export async function retryWithBackoff<T>(
   fn: (attempt: number) => Promise<T>,
@@ -38,7 +50,7 @@ export async function retryWithBackoff<T>(
   const base = opts.baseDelayMs ?? 250;
   const cap = opts.maxDelayMs ?? 4000;
   const sleep = opts.sleep ?? defaultSleep;
-  const isAborted = opts.isAborted ?? (() => false);
+  const isAborted = (): boolean => opts.signal?.aborted === true || opts.isAborted?.() === true;
 
   let attempt = 0;
   // The loop body either returns or rethrows; the outer `for` is just a guard
@@ -50,10 +62,12 @@ export async function retryWithBackoff<T>(
     try {
       return await fn(attempt);
     } catch (err) {
-      if (attempt >= max || !opts.isRetriable(err, attempt)) throw err;
+      // The abort is usually what made this attempt fail. Do not sleep on it:
+      // the caller is waiting for the loop to let go.
+      if (isAborted() || attempt >= max || !opts.isRetriable(err, attempt)) throw err;
       const delay = Math.min(cap, base * 2 ** attempt);
       opts.onRetry?.(err, attempt + 1, delay);
-      await sleep(delay);
+      await sleepUnlessAborted(sleep(delay), opts.signal);
       // Honor abort that arrived during the sleep window.
       if (isAborted()) throw err;
       attempt++;

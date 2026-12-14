@@ -13,6 +13,34 @@ beforeAll(() => {
   if (!customElements.get(CUSTOM_HOST)) customElements.define(CUSTOM_HOST, class extends S3 {});
 });
 
+describe("S3Callback reports its own failures", () => {
+  const load = async (src: string): Promise<HTMLElement> => {
+    const cb = document.createElement("s3-callback");
+    cb.setAttribute("on", "completed");
+    cb.setAttribute("src", src);
+    document.body.appendChild(cb);
+    await new Promise(r => setTimeout(r, 0));
+    return cb;
+  };
+
+  it("on the console by default, and only as an event when a listener takes over", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const events: Error[] = [];
+    const listen = (e: Event): void => { events.push((e as CustomEvent).detail); e.preventDefault(); };
+    // A refused `src` scheme is the one failure that needs no module loader.
+    (await load("javascript:alert(1)")).remove();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("<s3-callback> failed"), expect.any(Error));
+
+    error.mockClear();
+    document.addEventListener("s3-callback:error", listen);
+    (await load("javascript:alert(1)")).remove();
+    document.removeEventListener("s3-callback:error", listen);
+    expect(events).toHaveLength(1);
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+});
+
 describe("S3Callback host lookup respects config.tagNames", () => {
   it("default tag name: callback finds the ancestor <s3-uploader>", async () => {
     setConfig({ tagNames: { s3: "s3-uploader", s3Callback: "s3-callback" } });
