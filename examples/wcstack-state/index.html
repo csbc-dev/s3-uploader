@@ -50,14 +50,12 @@
       window.S3_REMOTE_CORE_URL = "ws://localhost:8080/s3-uploader";
     </script>
 
-    <!-- CDN-loaded — no bundler.
-         PRE-PUBLISH: `@csbc-dev/s3-uploader` is NOT on npm yet, so the esm.run
-         URL below 404s and this page does NOT work as committed. Until publish,
-         serve the REPO ROOT (after `npm run build`) and swap that one line for
-         a root-absolute local path:
-           <script type="module" src="/src/auto/remoteEnv.js"></script>
-         Leave the @wcstack/state line on its CDN URL (already published).
-         See README.md "Note (running before npm publish)" for the full recipe. -->
+    <!-- CDN-loaded — no bundler. Both URLs resolve to the latest version on npm.
+         This page needs @csbc-dev/s3-uploader 0.4.1 or later: before that,
+         `trigger` was not declared as an input, @wcstack/state did not write it,
+         and the Upload button did nothing.
+         To run this page against the local build instead, see README.md
+         "Running against the local build". -->
     <script type="module" src="https://esm.run/@wcstack/state/auto"></script>
     <script type="module" src="https://esm.run/@csbc-dev/s3-uploader/auto/remoteEnv"></script>
   </head>

@@ -285,7 +285,12 @@ export class S3 extends HTMLElement {
     ],
     // The element's own inputs, not a statement about the server: a remote
     // Core refuses `bucket` / `prefix` unless the server opened them.
-    inputs: S3_FULL_CLIENT_DECLARATION.inputs,
+    //
+    // `trigger` is written by bindings, so it is an input too: a binder may
+    // treat a member found only in `properties` as output-only. `key` can be
+    // set as well but is left out on purpose — it reads back as the key of the
+    // current upload, and a two-way binding would pin the next file to it.
+    inputs: [...(S3_FULL_CLIENT_DECLARATION.inputs ?? []), { name: "trigger" }],
     commands: [
       { name: "upload", async: true },
       { name: "abort" },

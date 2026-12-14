@@ -71,6 +71,31 @@ describe("S3 wcBindable contract", () => {
     expect(shellPropNames.has("trigger")).toBe(true);
   });
 
+  it("declares `trigger` as an input as well as a property", () => {
+    // A binder that respects the declaration writes a member only if it is an
+    // input: `@wcstack/state` treats a property that is not one as output-only,
+    // so `data-wcs="trigger: …"` silently did nothing.
+    const inputs = (S3.wcBindable.inputs ?? []).map((i) => i.name);
+    expect(inputs).toContain("trigger");
+    expect(S3.wcBindable.properties.map((p) => p.name)).toContain("trigger");
+  });
+
+  it("every declared input is writable on instances", () => {
+    const el = document.createElement("s3-uploader");
+    for (const { name } of S3.wcBindable.inputs ?? []) {
+      const descriptor = Object.getOwnPropertyDescriptor(S3.prototype, name);
+      expect(typeof descriptor?.set, `<s3-uploader> advertises input "${name}" but has no setter for it`).toBe("function");
+      expect(name in el).toBe(true);
+    }
+  });
+
+  it("does not declare `key` as an input, although it can be set", () => {
+    // Reading `key` gives the key of the current upload. A two-way binding
+    // would write that back as the explicit key, and the next file would be
+    // stored over the previous one.
+    expect((S3.wcBindable.inputs ?? []).map((i) => i.name)).not.toContain("key");
+  });
+
   it("forwards every Core input", () => {
     const coreInputs = new Set((S3Core.wcBindable.inputs ?? []).map((i) => i.name));
     const shellInputs = new Set((S3.wcBindable.inputs ?? []).map((i) => i.name));

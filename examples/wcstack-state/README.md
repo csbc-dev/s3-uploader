@@ -6,26 +6,35 @@ Static HTML page that uses `data-wcs` declarative bindings to wire
 PUTs the file straight to S3. CDN-loaded — **no bundler, no install step**. The
 shared [`delivery/`](../delivery/) server serves this page verbatim on port 5176.
 
-> **Note (running before npm publish):** the CDN URL
-> `https://esm.run/@csbc-dev/s3-uploader/auto/remoteEnv` resolves only once the
-> package is published to npm. Until then, build the repo (`npm run build` in
-> the root) and point that one `<script src>` at the local build using a
-> **root-absolute** path: `/src/auto/remoteEnv.js`. Leave the `@wcstack/state`
-> `<script src>` on its CDN URL — that package is already published, so only the
-> `@csbc-dev/s3-uploader` line changes.
->
-> A root-absolute path is used because `src/auto/remoteEnv.js` itself does
-> `import "../../dist/index.js"`, so both `src/auto/` and `dist/` must be
-> reachable from the serving root. The [`delivery/`](../delivery/) server maps
-> `/src/` and `/dist/` to the repo root for exactly this reason — so you do
-> **not** need to hand-serve the repo root yourself.
->
-> **Verify the `@wcstack/state` CDN line.** This page assumes
-> `https://esm.run/@wcstack/state/auto` is the published side-effect bootstrap
-> subpath for that package. If the page loads but no `<wcs-state>` bindings
-> apply, check the browser console for a 404/module-resolution error on that
-> line and adjust the subpath (and consider pinning a version, e.g.
-> `@wcstack/state@<version>/auto`) to match the package's actual `exports`.
+> **Needs `@csbc-dev/s3-uploader` 0.4.1 or later.** The page drives the upload
+> through a binding to `trigger`, and `@wcstack/state` writes a member only if
+> the element declares it as an input. Up to 0.4.0 `<s3-uploader>` did not, and
+> the Upload button did nothing.
+
+## Running against the local build
+
+The page loads the latest published versions from a CDN, not the code in this
+repository. To try a change of yours, build the repo (`npm run build` in the
+root) and replace the `@csbc-dev/s3-uploader` `<script>` in
+[`index.html`](index.html) with the local entry point. It imports
+`@wc-bindable/*` by name, which a browser resolves only through an import map;
+the map has to come before the first module script, the `@wcstack/state` one
+included:
+
+```html
+<script type="importmap">
+{ "imports": {
+  "@wc-bindable/core": "https://esm.run/@wc-bindable/core@0.14",
+  "@wc-bindable/remote": "https://esm.run/@wc-bindable/remote@0.14"
+} }
+</script>
+<script type="module" src="https://esm.run/@wcstack/state/auto"></script>
+<script type="module" src="/src/auto/remoteEnv.js"></script>
+```
+
+`src/auto/remoteEnv.js` loads `../../dist/index.js`. The
+[`delivery/`](../delivery/) server maps `/src/` and `/dist/` to the repo root, so
+the setup below works unchanged.
 
 ## Setup
 
@@ -55,8 +64,8 @@ shared [`delivery/`](../delivery/) server serves this page verbatim on port 5176
    ```
 
    It serves `index.html` verbatim (CDN default), and also maps `/src/` and
-   `/dist/` to the repo root for the pre-publish local-build swap above — so the
-   same command works either way. To serve **only** this page on a custom port:
+   `/dist/` to the repo root for the local build above — so the same command
+   works either way. To serve **only** this page on a custom port:
    `WCSTACK_PORT=5176 node ../delivery/server.js`. `file://` will not work.
 
 ## How remote mode is enabled here
