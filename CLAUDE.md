@@ -136,6 +136,10 @@ This section is specific to `@csbc-dev/s3-uploader`. For end-user usage, securit
 - Runtime dependencies: `@wc-bindable/core`, `@wc-bindable/remote` (both `^0.14` — see the JsonValue convention and the handshake rules below). **No AWS SDK** — SigV4 is hand-rolled on Web Crypto.
 - Dev dependencies of note: `typescript`, `vitest`, `@playwright/test`, `happy-dom`, `ws`.
 
+### Record of the specification check
+
+[docs/branch-ledger/](docs/branch-ledger/README.md) (Japanese, English summary; not in the npm package) records the 2026-12-15 check of the README for undecided cases: what was found in 0.3.0, what was decided, and what is still unverified against real S3. It describes 0.3.0. The README is the current contract.
+
 ### Source layout
 
 ```
