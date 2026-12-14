@@ -8,7 +8,7 @@
  *   :5175  vue            -> ../vue/dist            (vite build output)
  *   :5176  wcstack-state  -> ../wcstack-state/index.html  (served verbatim)
  *                            + /src/ and /dist/ from the repo root, so the
- *                            pre-publish local-build path resolves (see below)
+ *                            local-build variant resolves (see below)
  *
  * It does NO S3 work and holds NO credentials — that is the Core host
  * (../server), a separate WebSocket process. Each page connects to it directly:
@@ -78,8 +78,8 @@ function staticDist(distDir) {
 
 // --- wcstack-state: one self-contained file (served verbatim) ---
 //
-// Post-publish, index.html loads @csbc-dev/s3-uploader from a CDN and only `/`
-// is requested. Pre-publish, swap that one <script src> to "/src/auto/remoteEnv.js"
+// index.html loads @csbc-dev/s3-uploader from a CDN, and only `/` is requested.
+// To run the local build instead, that <script src> becomes "/src/auto/remoteEnv.js"
 // (see wcstack-state/README.md): remoteEnv.js then does `import "../../dist/index.js"`,
 // so BOTH /src/ and /dist/ must resolve from the repo root — which is why this
 // handler maps them. (The CDN's @wcstack/state line never needs them.)

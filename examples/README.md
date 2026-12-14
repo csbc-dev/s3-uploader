@@ -18,7 +18,7 @@ traverse that socket** — only signing requests, progress, and completion do.
 | [`vanilla/`](vanilla/) | Vite + `bind()` from `@wc-bindable/core` | Pure-JS imperative binding |
 | [`react/`](react/) | Vite + React 19 + `@wc-bindable/react` | `useWcBindable` (callback ref + fan-out) |
 | [`vue/`](vue/) | Vite + Vue 3 + `@wc-bindable/vue` | `useWcBindable` composable |
-| [`wcstack-state/`](wcstack-state/) | CDN `<wcs-state>` + `data-wcs` | Declarative HTML attribute binding (CDN-loaded; needs a local-build swap pre-publish — see note below) |
+| [`wcstack-state/`](wcstack-state/) | CDN `<wcs-state>` + `data-wcs` | Declarative HTML attribute binding (CDN-loaded: the published version, not this repo's build — see note below) |
 
 All four clients connect to the one shared [`server/`](server/) and render an
 identical upload card: a file picker, an Upload/Abort pair, a live progress bar
@@ -77,13 +77,10 @@ Open any printed URL. See [`delivery/README.md`](delivery/README.md) for details
 > `npm run dev` (hot reload) on its dev port — it hits the same Core host over
 > WebSocket. That is for iteration only; the canonical run is build + delivery.
 
-> **Pre-publish caveat (wcstack-state only):** unlike the three Vite clients,
-> `wcstack-state/index.html` loads `@csbc-dev/s3-uploader` from a CDN URL that
-> only resolves once the package is published to npm. Until then, swap that one
-> `<script src>` for the root-absolute local build `/src/auto/remoteEnv.js` — the
-> `delivery/` server maps `/src/` and `/dist/` to the repo root so it resolves.
-> See [`wcstack-state/README.md`](wcstack-state/README.md#setup) for the exact
-> steps.
+> **wcstack-state runs the published version.** Unlike the three Vite clients,
+> `wcstack-state/index.html` loads the latest `@csbc-dev/s3-uploader` from a CDN,
+> not the build in this repo. To run it against the repo, see
+> [`wcstack-state/README.md`](wcstack-state/README.md#running-against-the-local-build).
 
 ## What all four clients demonstrate
 
@@ -153,7 +150,7 @@ in the package README. For an S3-compatible store (MinIO, R2, …) set
 - [`server/README.md`](server/README.md) — Core-host internals: per-connection
   `S3Core`, credential handling, prefix scoping, post-process hooks.
 - [`delivery/README.md`](delivery/README.md) — the static delivery server: ports,
-  build prerequisites, and the wcstack-state pre-publish mapping.
+  build prerequisites, and the mapping that lets wcstack-state use the local build.
 - [`../README.md`](../README.md) — full component documentation (API surface,
   multipart sizing, retry policy, error taxonomy, security responsibilities).
 - [`../CLAUDE.md`](../CLAUDE.md) — CSBC architecture context (why this is Case C).

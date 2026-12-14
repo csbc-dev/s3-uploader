@@ -98,17 +98,16 @@ Matching webauthn: the three Vite clients are **built**, and the shared
 
 - **Single self-contained file** — one `index.html`, no bundler, no build step.
   The [`delivery/`](./delivery/) server serves it **verbatim** at port 5176
-  (no injection). The one [`README`](./wcstack-state/README.md) documents the
-  pre-publish swap.
+  (no injection). The one [`README`](./wcstack-state/README.md) documents how
+  to run it against the local build.
 - **CDN-based**:
-  - `@wcstack/state` → `https://esm.run/@wcstack/state/auto` (already published;
-    leave on the CDN).
+  - `@wcstack/state` → `https://esm.run/@wcstack/state/auto`
   - `@csbc-dev/s3-uploader` → `https://esm.run/@csbc-dev/s3-uploader/auto/remoteEnv`
-    **once published to npm**. Until then, point that one `<script src>` at the
-    **root-absolute** local build `/src/auto/remoteEnv.js`; the `delivery/`
-    server maps `/src/` and `/dist/` to the repo root so that path — and the
-    `import "../../dist/index.js"` inside it — resolves. (No need to hand-serve
-    the repo root with `npx serve`; `delivery/` does the mapping.)
+  - Both are the **published** versions: this page does not exercise a change in
+    the repo until it is released. Before a release, run it once against the
+    local build — `/src/auto/remoteEnv.js` plus an import map for
+    `@wc-bindable/*`, as the README shows; `delivery/` maps `/src/` and
+    `/dist/` to the repo root for that.
 - **Remote URL comes from a global**, not a `bootstrapS3()` call: an inline
   classic `<script>` sets `window.S3_REMOTE_CORE_URL` during parse;
   `auto/remoteEnv` reads it (`remoteSettingType: "env"` has no implicit fallback).

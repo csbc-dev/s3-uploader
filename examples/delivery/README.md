@@ -8,7 +8,7 @@ One dependency-free Node process that serves all four front-end demos as
 | `vanilla` | 5173 | `../vanilla/dist` (`vite build` output) |
 | `react` | 5174 | `../react/dist` (`vite build` output) |
 | `vue` | 5175 | `../vue/dist` (`vite build` output) |
-| `wcstack-state` | 5176 | `../wcstack-state/index.html` verbatim (+ `/src/` and `/dist/` from the repo root, pre-publish only) |
+| `wcstack-state` | 5176 | `../wcstack-state/index.html` verbatim (+ `/src/` and `/dist/` from the repo root, for the local build) |
 
 This server does **no** S3 work and holds **no** credentials — that is the
 [Core host](../server/) (`../server`, a separate WebSocket process on `:8080`).
@@ -39,12 +39,11 @@ the target **S3 bucket's CORS `AllowedOrigins`** (see
 direct PUT to S3 is blocked. Override with `VANILLA_PORT` / `REACT_PORT` /
 `VUE_PORT` / `WCSTACK_PORT`, but then add the new origin to the bucket CORS too.
 
-## wcstack-state pre-publish note
+## wcstack-state and the local build
 
-Until `@csbc-dev/s3-uploader` is published to npm, `wcstack-state/index.html`
-must load the package from a local build instead of the CDN. Swap that one
-`<script src>` to the root-absolute `/src/auto/remoteEnv.js` (see
-[`../wcstack-state/README.md`](../wcstack-state/README.md)); this server already
-maps `/src/` and `/dist/` to the repo root so that path — and the
-`import "../../dist/index.js"` inside it — resolves. After publish, the page
-uses the CDN and neither mapping is touched.
+As committed, `wcstack-state/index.html` loads the published package from a
+CDN and touches neither mapping. To run it against the repo instead, follow
+[`../wcstack-state/README.md`](../wcstack-state/README.md#running-against-the-local-build):
+this server maps `/src/` and `/dist/` to the repo root, so
+`/src/auto/remoteEnv.js` — and the `import "../../dist/index.js"` inside it —
+resolves.
