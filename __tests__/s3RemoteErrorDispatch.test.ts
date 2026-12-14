@@ -447,7 +447,7 @@ describe("remote Shell — only an `error` update applied after the connection's
    * an app adds by subclassing. The setter throws before any state change,
    * so the Core publishes nothing for it.
    */
-  class BucketAllowlistCore extends S3Core {
+  class BucketAllowlistCore extends S3Core.withClientAccess({ inputs: ["bucket"] }) {
     override get bucket(): string { return super.bucket; }
     override set bucket(value: string) {
       if (value !== "b") throw new Error(`bucket "${value}" is not allowed`);
@@ -632,7 +632,7 @@ describe("remote Shell — only an `error` update applied after the connection's
    * A subclass whose setter publishes before throwing (the Core's own
    * `_setError` path).
    */
-  class PublishingCore extends S3Core {
+  class PublishingCore extends S3Core.withClientAccess({ inputs: ["bucket"] }) {
     override get bucket(): string { return super.bucket; }
     override set bucket(value: string) {
       if (value !== "b") {
@@ -1052,11 +1052,29 @@ describe("remote Shell — a dropped WebSocket is reported once", () => {
     expectConnectionError(errors, el, "lost");
   });
 
-  it("a later upload() on the torn-down element is a separate failure with its own event", async () => {
+  it("a later upload() opens a new connection; its failure is a separate event", async () => {
     const { el, ws, errors } = mount(new TestProvider());
     ws.open();
     await flushMany();
     ws.drop();
+    expect(errors).toHaveLength(1);
+    el.file = new Blob(["x"]);
+
+    const pending = rejectionOf(el.upload());
+    expect(sockets).toHaveLength(2);
+    sockets[1].drop(); // the server is still unreachable
+    await pending;
+
+    expect(errors).toHaveLength(2);
+    expect((errors[1] as Error).message).toMatch(/WebSocket connection failed/);
+  });
+
+  it("a later upload() on an element outside the document still fails at once", async () => {
+    const { el, ws, errors } = mount(new TestProvider());
+    ws.open();
+    await flushMany();
+    ws.drop();
+    el.remove();
     el.file = new Blob(["x"]);
 
     const rejection = await rejectionOf(el.upload());

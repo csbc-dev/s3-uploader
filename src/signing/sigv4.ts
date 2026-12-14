@@ -1,12 +1,12 @@
 /**
- * Minimal AWS Signature V4 presigner for S3 GET/PUT/DELETE.
+ * Minimal AWS Signature V4 presigner for S3 GET/HEAD/PUT/POST/DELETE.
  *
  * Implemented against Web Crypto (globalThis.crypto.subtle) so it works
  * unchanged on Node 19+ and modern browsers without an AWS SDK.
  *
  * Only the subset required for presigned URLs is covered:
  *   - UNSIGNED-PAYLOAD payload hash (the body never flows through Core)
- *   - host as the only signed header
+ *   - `host`, plus any header the caller pins through `signedHeaders`
  *   - virtual-hosted-style and path-style endpoints
  */
 
@@ -44,7 +44,7 @@ export interface SigV4Credentials {
 }
 
 export interface SigV4PresignParams {
-  method: "GET" | "PUT" | "POST" | "DELETE";
+  method: "GET" | "HEAD" | "PUT" | "POST" | "DELETE";
   region: string;
   bucket: string;
   key: string;
@@ -58,6 +58,14 @@ export interface SigV4PresignParams {
   forcePathStyle?: boolean;
   /** extra query params to include in the signature (and final URL). */
   extraQuery?: Record<string, string>;
+  /**
+   * Request headers to cover with the signature, besides `host`. Whoever uses
+   * the URL must then send each of them with exactly this value: S3 rebuilds
+   * the canonical request from the headers it received, so a different or
+   * missing value fails as `SignatureDoesNotMatch`. An unsigned header is only
+   * a suggestion to the holder of the URL.
+   */
+  signedHeaders?: Record<string, string>;
   /**
    * Maximum tolerated drift between the signer's clock and a reference clock
    * (`referenceNow`, defaulting to `Date.now()`). When set and `params.now`
@@ -197,6 +205,57 @@ function formatAmzDate(d: Date): { amzDate: string; dateStamp: string } {
   };
 }
 
+/**
+ * Reject a bucket that is not a plain name.
+ *
+ * The bucket is spliced into the URL unescaped — into the HOST in
+ * virtual-hosted style. A value such as `internal-host:8080/admin?` would
+ * therefore move the request to another server, and `AwsS3Provider` fetches
+ * control-plane URLs itself and reports the response in its error: a
+ * server-side request forgery for anyone who can choose the bucket. S3's own
+ * naming rules are stricter than this; legacy upper-case and underscore names
+ * are let through.
+ */
+function assertBucketName(bucket: string): void {
+  if (!/^[A-Za-z0-9._-]+$/.test(bucket) || /^\.+$/.test(bucket)) {
+    throw new Error(
+      `[@csbc-dev/s3-uploader] invalid bucket name ${JSON.stringify(bucket)}. Only letters, digits, ".", "_" and "-" are allowed.`,
+    );
+  }
+}
+
+/**
+ * Reject a key with a `.` or `..` path segment.
+ *
+ * S3 itself would store such a key literally, but no URL parser sends it that
+ * way: browsers and `fetch` collapse dot segments before the request leaves,
+ * so the path S3 receives is not the one that was signed and the upload fails
+ * as an opaque 403. Failing here names the cause.
+ */
+function assertNoDotSegments(key: string): void {
+  if (key.split("/").some(segment => segment === "." || segment === "..")) {
+    throw new Error(
+      `[@csbc-dev/s3-uploader] key ${JSON.stringify(key)} contains a "." or ".." path segment, which a URL cannot carry.`,
+    );
+  }
+}
+
+/**
+ * Lower-cased, trimmed and sorted header list for the canonical request.
+ * Runs of spaces are collapsed the way S3 does before it signs its side.
+ */
+function canonicalHeaders(host: string, extra: Record<string, string> | undefined): Array<[string, string]> {
+  const headers = new Map<string, string>([["host", host]]);
+  for (const [rawName, rawValue] of Object.entries(extra ?? {})) {
+    const name = rawName.trim().toLowerCase();
+    if (!name || headers.has(name)) {
+      throw new Error(`[@csbc-dev/s3-uploader] signedHeaders must not include "${rawName}" (empty, "host", or a duplicate).`);
+    }
+    headers.set(name, String(rawValue).trim().replace(/ +/g, " "));
+  }
+  return [...headers].sort(([a], [b]) => (a < b ? -1 : 1));
+}
+
 function buildHost(bucket: string, region: string, endpoint: string | undefined, pathStyle: boolean): { host: string; pathPrefix: string; protocol: string } {
   // Virtual-hosted style splices the bucket name into the hostname
   // (`<bucket>.s3.<region>.amazonaws.com`). A bucket name containing a dot
@@ -264,6 +323,8 @@ export async function presignS3Url(
   if (!params.region) throw new Error("[@csbc-dev/s3-uploader] missing region.");
   if (!params.bucket) throw new Error("[@csbc-dev/s3-uploader] missing bucket.");
   if (!params.key) throw new Error("[@csbc-dev/s3-uploader] missing key.");
+  assertBucketName(params.bucket);
+  assertNoDotSegments(params.key);
   // AWS hard cap is 604800 seconds (7 days). Validate the input shape before
   // coercion: `| 0` is a signed int32 conversion and silently wraps values >=
   // 2^31 to negative numbers — `Math.max(1, ...)` then hides the wrap by
@@ -311,7 +372,8 @@ export async function presignS3Url(
 
   const credentialScope = `${dateStamp}/${params.region}/${SERVICE}/aws4_request`;
   const credential = `${creds.accessKeyId}/${credentialScope}`;
-  const signedHeaders = "host";
+  const headers = canonicalHeaders(host, params.signedHeaders);
+  const signedHeaders = headers.map(([name]) => name).join(";");
 
   // Reject any attempt to override reserved SigV4 query parameters via
   // `extraQuery`. Allowing them through would let a caller clobber the
@@ -360,7 +422,7 @@ export async function presignS3Url(
     params.method,
     canonicalUri,
     canonQueryStr,
-    `host:${host}\n`,
+    headers.map(([name, value]) => `${name}:${value}\n`).join(""),
     signedHeaders,
     UNSIGNED_PAYLOAD,
   ].join("\n");

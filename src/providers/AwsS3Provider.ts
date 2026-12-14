@@ -1,7 +1,9 @@
 import {
-  IS3Provider, S3RequestOptions, PresignedUpload, PresignedDownload, MultipartPart,
+  IS3Provider, S3RequestOptions, PresignedUpload, PresignedDownload, MultipartPart, S3ObjectHead,
 } from "../types.js";
 import { presignS3Url, SigV4Credentials } from "../signing/sigv4.js";
+import { resolveObjectKey } from "../objectKey.js";
+import { retryWithBackoff } from "../retry.js";
 import { raiseError } from "../raiseError.js";
 import { readProcessEnv } from "../processEnv.js";
 
@@ -77,9 +79,53 @@ function buildCompleteXml(parts: MultipartPart[]): string {
   return `<CompleteMultipartUpload>${items}</CompleteMultipartUpload>`;
 }
 
+/**
+ * Failure of a control-plane request. The message carries S3's `Code` /
+ * `Message` only: it is what the Core publishes to the browser. The raw body
+ * stays on `responseBody`, readable server-side through
+ * `S3Core.originalError` (extra fields never cross the wire).
+ */
+class S3ControlPlaneError extends Error {
+  readonly status: number;
+  readonly responseBody: string;
+  /** Whether S3 said, in effect, "try the same request again". */
+  readonly transient: boolean;
+  constructor(operation: string, status: number, body: string, detail?: string) {
+    const code = extractTag(body, "Code");
+    const message = extractTag(body, "Message");
+    const reason = detail ?? [code, message].filter(Boolean).join(" ");
+    super(`[@csbc-dev/s3-uploader] ${operation} failed (${status})${reason ? `: ${reason}` : ""}`);
+    this.status = status;
+    this.responseBody = body;
+    // S3 can report these inside a 200 response as well, once it has started
+    // to answer a long-running CompleteMultipartUpload.
+    this.transient = status >= 500 || status === 429
+      || code === "InternalError" || code === "SlowDown" || code === "ServiceUnavailable";
+  }
+}
+
+/** Retries of a CompleteMultipartUpload that S3 answered with a transient error. */
+const COMPLETE_RETRIES = 3;
+/** Largest delay a timer can hold; anything above fires immediately. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Validate a timeout option. `0` disables; too large a value is capped, not wrapped. */
+function resolveTimeout(name: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || Number.isNaN(value) || value < 0) {
+    raiseError(`${name} must be a non-negative number of milliseconds, got ${value}.`);
+  }
+  if (value === 0 || value === Infinity) return 0;
+  return Math.min(Math.max(1, Math.trunc(value)), MAX_TIMER_MS);
+}
+
 export interface AwsS3ProviderOptions {
   region?: string;
-  /** Optional explicit credentials. When omitted, env vars are read. */
+  /**
+   * Optional explicit credentials. When omitted, env vars are read. Either way
+   * they are read once, here: with expiring credentials, create a new provider
+   * when they rotate.
+   */
   credentials?: SigV4Credentials;
   /** Custom endpoint for S3-compatible stores (R2, MinIO, Wasabi). */
   endpoint?: string;
@@ -89,7 +135,8 @@ export interface AwsS3ProviderOptions {
   defaultExpiresInSeconds?: number;
   /**
    * Timeout (ms) for the provider's own control-plane HTTP calls —
-   * deleteObject, initiateMultipart, completeMultipart, abortMultipart.
+   * headObject, deleteObject, initiateMultipart, abortMultipart.
+   * completeMultipart has its own, `completeMultipartTimeoutMs`.
    * Does NOT apply to the data-plane PUTs the browser runs against the
    * presigned URLs (those are not issued by this provider). Protects
    * against a stalled S3 endpoint / misrouted DNS hanging the server
@@ -97,6 +144,28 @@ export interface AwsS3ProviderOptions {
    * timeout (not recommended outside tests).
    */
   controlPlaneTimeoutMs?: number;
+  /**
+   * Timeout (ms) for one CompleteMultipartUpload request. Separate from
+   * `controlPlaneTimeoutMs` because S3 assembles the object while the request
+   * is open, which can take minutes for a large one; giving up early reports a
+   * failure for an upload that succeeds. Default 600 000 ms (10 min). `0`
+   * disables the timeout.
+   */
+  completeMultipartTimeoutMs?: number;
+  /**
+   * `Content-Disposition` for every presigned GET, e.g. `"attachment"` so a
+   * browser downloads the file instead of rendering it whatever its stored
+   * content type. Default: not set.
+   */
+  downloadContentDisposition?: string;
+  /**
+   * Refuse to replace an existing object: sends a signed `If-None-Match: *`
+   * with the single PUT and with CompleteMultipartUpload, so S3 answers 412
+   * when the key is taken. This also makes a presigned PUT URL useless once the
+   * object exists. A PUT that is retried after its response was lost fails with
+   * 412 too, although the object is the one just sent. Default `false`.
+   */
+  preventOverwrite?: boolean;
 }
 
 function resolveCredentials(opts: AwsS3ProviderOptions): SigV4Credentials {
@@ -136,6 +205,9 @@ export class AwsS3Provider implements IS3Provider {
   private _forcePathStyle?: boolean;
   private _defaultExpires: number;
   private _controlPlaneTimeoutMs: number;
+  private _completeTimeoutMs: number;
+  private _downloadContentDisposition?: string;
+  private _preventOverwrite: boolean;
 
   constructor(options: AwsS3ProviderOptions = {}) {
     this._credentials = resolveCredentials(options);
@@ -147,7 +219,10 @@ export class AwsS3Provider implements IS3Provider {
     // well above typical control-plane latency (p99 for CreateMultipartUpload
     // is under 1 s). 0 disables the timeout — test code uses this to avoid
     // racing with the mock server.
-    this._controlPlaneTimeoutMs = options.controlPlaneTimeoutMs ?? 30000;
+    this._controlPlaneTimeoutMs = resolveTimeout("controlPlaneTimeoutMs", options.controlPlaneTimeoutMs, 30_000);
+    this._completeTimeoutMs = resolveTimeout("completeMultipartTimeoutMs", options.completeMultipartTimeoutMs, 600_000);
+    this._downloadContentDisposition = options.downloadContentDisposition || undefined;
+    this._preventOverwrite = options.preventOverwrite === true;
   }
 
   /**
@@ -161,18 +236,21 @@ export class AwsS3Provider implements IS3Provider {
    * when it is not — we target environments where `fetch` exists, but some
    * older embedded runtimes ship fetch without the static timeout helper.
    */
-  private _withTimeout(init: RequestInit = {}): { init: RequestInit; cleanup: () => void } {
-    if (this._controlPlaneTimeoutMs <= 0) {
+  private _withTimeout(
+    init: RequestInit = {},
+    timeoutMs: number = this._controlPlaneTimeoutMs,
+  ): { init: RequestInit; cleanup: () => void } {
+    if (timeoutMs <= 0) {
       return { init, cleanup: () => {} };
     }
     if (typeof (AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }).timeout === "function") {
       return {
-        init: { ...init, signal: AbortSignal.timeout(this._controlPlaneTimeoutMs) },
+        init: { ...init, signal: AbortSignal.timeout(timeoutMs) },
         cleanup: () => {},
       };
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this._controlPlaneTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     return {
       init: { ...init, signal: controller.signal },
       cleanup: () => clearTimeout(timer),
@@ -181,19 +259,28 @@ export class AwsS3Provider implements IS3Provider {
 
   private _resolveKey(key: string, prefix?: string): string {
     if (!key) raiseError("key is required.");
-    const p = prefix ? prefix.replace(/^\/+|\/+$/g, "") : "";
-    const k = key.replace(/^\/+/, "");
     // `key` may be non-empty yet normalise to "" (e.g. "/" or "///"). The
     // caller's `if (!key)` guard does not catch that, and the result would
     // be a trailing-slash object key ("prefix/") or the empty string — both
     // address a "directory" placeholder rather than an object and would have
     // S3 reject the PUT with an opaque error.
-    if (!k) raiseError("key must not be empty after stripping leading slashes.");
-    return p ? `${p}/${k}` : k;
+    if (!key.replace(/^\/+/, "")) raiseError("key must not be empty after stripping leading slashes.");
+    return resolveObjectKey(key, prefix);
+  }
+
+  resolveKey(key: string, opts: S3RequestOptions): string {
+    return resolveObjectKey(key, opts.prefix);
   }
 
   async presignUpload(key: string, opts: S3RequestOptions): Promise<PresignedUpload> {
     const fullKey = this._resolveKey(key, opts.prefix);
+    // Every header returned here is signed, so the browser has to send it as
+    // is. Content-Type in particular: S3 records whatever the PUT carries, so
+    // an unsigned one would let a client that declared `image/png` (and passed
+    // a wrapper's allowlist with it) store `text/html`.
+    const headers: Record<string, string> = {};
+    if (opts.contentType) headers["Content-Type"] = opts.contentType;
+    if (this._preventOverwrite) headers["If-None-Match"] = "*";
     const result = await presignS3Url(this._credentials, {
       method: "PUT",
       region: this._region,
@@ -202,11 +289,8 @@ export class AwsS3Provider implements IS3Provider {
       expiresInSeconds: opts.expiresInSeconds ?? this._defaultExpires,
       endpoint: this._endpoint,
       forcePathStyle: this._forcePathStyle,
+      signedHeaders: headers,
     });
-    // Content-Type is intentionally NOT signed (UNSIGNED-PAYLOAD + host-only signed headers).
-    // The browser may set it freely on the PUT; S3 records whatever is sent.
-    const headers: Record<string, string> = {};
-    if (opts.contentType) headers["Content-Type"] = opts.contentType;
     return {
       url: result.url,
       method: "PUT",
@@ -217,6 +301,7 @@ export class AwsS3Provider implements IS3Provider {
 
   async presignDownload(key: string, opts: S3RequestOptions): Promise<PresignedDownload> {
     const fullKey = this._resolveKey(key, opts.prefix);
+    const disposition = opts.responseContentDisposition ?? this._downloadContentDisposition;
     const result = await presignS3Url(this._credentials, {
       method: "GET",
       region: this._region,
@@ -225,8 +310,39 @@ export class AwsS3Provider implements IS3Provider {
       expiresInSeconds: opts.expiresInSeconds ?? this._defaultExpires,
       endpoint: this._endpoint,
       forcePathStyle: this._forcePathStyle,
+      ...(disposition ? { extraQuery: { "response-content-disposition": disposition } } : {}),
     });
     return { url: result.url, method: "GET", expiresAt: result.expiresAt };
+  }
+
+  async headObject(key: string, opts: S3RequestOptions): Promise<S3ObjectHead> {
+    const fullKey = this._resolveKey(key, opts.prefix);
+    const presigned = await presignS3Url(this._credentials, {
+      method: "HEAD",
+      region: this._region,
+      bucket: opts.bucket,
+      key: fullKey,
+      expiresInSeconds: 60,
+      endpoint: this._endpoint,
+      forcePathStyle: this._forcePathStyle,
+    });
+    const { init, cleanup } = this._withTimeout({ method: "HEAD" });
+    let res: Response;
+    try {
+      res = await globalThis.fetch(presigned.url, init);
+    } finally {
+      cleanup();
+    }
+    // A HEAD response has no body to quote an error code from.
+    if (!res.ok) {
+      throw new S3ControlPlaneError("headObject", res.status, "", res.status === 404 ? "the object does not exist" : undefined);
+    }
+    const length = res.headers.get("Content-Length");
+    const size = length === null ? NaN : Number(length);
+    if (!Number.isFinite(size)) raiseError("headObject returned no Content-Length.");
+    const etag = res.headers.get("ETag")?.replace(/^"|"$/g, "");
+    const contentType = res.headers.get("Content-Type");
+    return { size, ...(etag ? { etag } : {}), ...(contentType ? { contentType } : {}) };
   }
 
   async deleteObject(key: string, opts: S3RequestOptions): Promise<void> {
@@ -254,7 +370,7 @@ export class AwsS3Provider implements IS3Provider {
     } finally {
       cleanup();
     }
-    if (!res.ok) raiseError(`delete failed (${res.status}): ${errBody}`);
+    if (!res.ok) throw new S3ControlPlaneError("delete", res.status, errBody);
   }
 
   // --- Multipart upload ---
@@ -288,9 +404,9 @@ export class AwsS3Provider implements IS3Provider {
     } finally {
       cleanup();
     }
-    if (!res.ok) raiseError(`initiateMultipart failed (${res.status}): ${xml}`);
+    if (!res.ok) throw new S3ControlPlaneError("initiateMultipart", res.status, xml);
     const uploadId = extractTag(xml, "UploadId");
-    if (!uploadId) raiseError(`initiateMultipart returned no UploadId: ${xml}`);
+    if (!uploadId) throw new S3ControlPlaneError("initiateMultipart", res.status, xml, "the response has no UploadId");
     return { uploadId };
   }
 
@@ -326,6 +442,27 @@ export class AwsS3Provider implements IS3Provider {
   ): Promise<{ etag: string }> {
     if (!parts.length) raiseError("completeMultipart requires at least one part.");
     const fullKey = this._resolveKey(key, opts.prefix);
+    // S3 documents 5xx answers to this call (and errors inside a 200) as
+    // retriable. Without a retry one "SlowDown" throws away every uploaded
+    // part, because the Core aborts the upload when this rejects. A transport
+    // failure or timeout is NOT retried: S3 may have finished, and a second
+    // request would then be answered with a misleading NoSuchUpload.
+    return retryWithBackoff(
+      () => this._completeOnce(fullKey, uploadId, parts, opts),
+      {
+        maxRetries: COMPLETE_RETRIES,
+        isRetriable: (e) => e instanceof S3ControlPlaneError && e.transient,
+      },
+    );
+  }
+
+  private async _completeOnce(
+    fullKey: string,
+    uploadId: string,
+    parts: MultipartPart[],
+    opts: S3RequestOptions,
+  ): Promise<{ etag: string }> {
+    const conditional: Record<string, string> = this._preventOverwrite ? { "If-None-Match": "*" } : {};
     const presigned = await presignS3Url(this._credentials, {
       method: "POST",
       region: this._region,
@@ -335,13 +472,14 @@ export class AwsS3Provider implements IS3Provider {
       endpoint: this._endpoint,
       forcePathStyle: this._forcePathStyle,
       extraQuery: { uploadId },
+      signedHeaders: conditional,
     });
     const body = buildCompleteXml(parts);
     const { init, cleanup } = this._withTimeout({
       method: "POST",
-      headers: { "Content-Type": "application/xml" },
+      headers: { "Content-Type": "application/xml", ...conditional },
       body,
-    });
+    }, this._completeTimeoutMs);
     let res: Response;
     let xml: string;
     try {
@@ -353,20 +491,18 @@ export class AwsS3Provider implements IS3Provider {
     } finally {
       cleanup();
     }
-    if (!res.ok) raiseError(`completeMultipart failed (${res.status}): ${xml}`);
+    if (!res.ok) throw new S3ControlPlaneError("completeMultipart", res.status, xml);
     // S3 can return a 200 with an Error body when finalize fails after the
     // upload has been "accepted" — detect by looking for an <Error> tag.
     // Use `extractTag` so namespace-prefixed forms (`<x:Error>` from
     // S3-compatible servers that emit qualified names) match the same way
-    // the body's `<Code>` / `<Message>` extraction below does. The previous
+    // the body's `<Code>` / `<Message>` extraction does. The previous
     // `/<Error>/` literal-match silently skipped this branch on those
     // bodies, returning success and letting an in-band failure propagate as
     // a missing-ETag fault one line down — harder to diagnose than the
     // direct `S3 error: <code> <message>` surface.
     if (extractTag(xml, "Error") !== null) {
-      const code = extractTag(xml, "Code") ?? "Unknown";
-      const message = extractTag(xml, "Message") ?? "";
-      raiseError(`completeMultipart S3 error: ${code} ${message}`);
+      throw new S3ControlPlaneError("completeMultipart", res.status, xml);
     }
     const rawEtag = extractTag(xml, "ETag");
     if (rawEtag === null || rawEtag === "") {
@@ -377,7 +513,7 @@ export class AwsS3Provider implements IS3Provider {
       // completion, silently breaks any integrity check downstream, and
       // corrupts the metadata the registerPostProcess hook hands to the
       // database. Fail loudly instead; the caller can retry or abort.
-      raiseError(`completeMultipart returned no ETag: ${xml}`);
+      throw new S3ControlPlaneError("completeMultipart", res.status, xml, "the response has no ETag");
     }
     const etag = rawEtag.replace(/^"|"$/g, "");
     return { etag };
@@ -412,7 +548,7 @@ export class AwsS3Provider implements IS3Provider {
       cleanup();
     }
     if (!res.ok && res.status !== 404) {
-      raiseError(`abortMultipart failed (${res.status}): ${errBody}`);
+      throw new S3ControlPlaneError("abortMultipart", res.status, errBody);
     }
   }
 }

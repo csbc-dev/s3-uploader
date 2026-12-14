@@ -304,6 +304,89 @@ test.skip("non-retriable part-PUT failure triggers remote abortMultipart cleanup
   expect(server.state.objects.has("test-bucket/large.bin")).toBe(false);
 });
 
+/** Open the client page, wait out its own uploads, and forget them. */
+async function openIdleClient(page: import("@playwright/test").Page): Promise<void> {
+  await page.goto(`http://localhost:${server.port}/client.html`);
+  await expect(page.locator("#status")).toHaveText("done", { timeout: 15000 });
+  server.state.objects.clear();
+}
+
+test("the PUT carries the Content-Type that was signed, and no other is accepted", async ({ page }) => {
+  // The mock verifies signatures over the headers as received, so this fails if
+  // the browser rewrites the value on its way (a charset, a case change).
+  await openIdleClient(page);
+  const status = await page.evaluate(async () => {
+    const el = document.getElementById("s3") as HTMLElement & { file: Blob; key: string; upload(): Promise<string> };
+    const types = ["", "text/plain", "text/plain; charset=UTF-8", "image/svg+xml"];
+    for (const [i, type] of types.entries()) {
+      el.file = new Blob(["x"], { type });
+      el.key = `typed-${i}`;
+      await el.upload();
+    }
+    // Take a URL signed for one type and use it with another.
+    const put = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      put.call(this, name, name === "Content-Type" ? "text/html" : value);
+    };
+    el.file = new Blob(["<script>"], { type: "image/png" });
+    el.key = "lie.png";
+    return el.upload().then(() => "stored", (e: Error & { status?: number }) => e.status);
+  });
+  expect(status).toBe(403);
+  expect([...server.state.objects].map(([key, o]) => [key, o.contentType])).toEqual([
+    ["test-bucket/typed-0", undefined],
+    ["test-bucket/typed-1", "text/plain"],
+    ["test-bucket/typed-2", "text/plain; charset=utf-8"],
+    ["test-bucket/typed-3", "image/svg+xml"],
+  ]);
+});
+
+test("the next file can be started from the completed event", async ({ page }) => {
+  await openIdleClient(page);
+  await page.evaluate(async () => {
+    const el = document.getElementById("s3") as HTMLElement & { file: Blob; key: string; trigger: boolean };
+    const queue = ["q1", "q2", "q3"];
+    const next = (): void => {
+      const key = queue.shift();
+      if (!key) return;
+      el.file = new Blob([key]);
+      el.key = key;
+      el.trigger = true;
+    };
+    el.addEventListener("s3-uploader:completed-changed", (e) => { if ((e as CustomEvent).detail) next(); });
+    next();
+  });
+  await expect.poll(() => [...server.state.objects.keys()]).toEqual(["test-bucket/q1", "test-bucket/q2", "test-bucket/q3"]);
+});
+
+test("moving the element mid-upload ends that upload for good", async ({ page }) => {
+  await openIdleClient(page);
+  const outcome = await page.evaluate(async () => {
+    const el = document.getElementById("s3") as HTMLElement & { file: Blob; key: string; upload(): Promise<string> };
+    el.key = "doc.txt";
+    el.file = new Blob(["VERSION-1"]);
+    // Move while the PUT is on its way: that is the moment a retry was armed.
+    const first = new Promise<string>((resolve) => {
+      const send = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function (body) {
+        XMLHttpRequest.prototype.send = send;
+        send.call(this, body);
+        const parent = document.createElement("div");
+        document.body.append(parent);
+        parent.append(el);
+      };
+      el.upload().then(() => resolve("ok"), (e: Error) => resolve(e.message));
+    });
+    const message = await first;
+    el.file = new Blob(["VERSION-2"]);
+    await el.upload();
+    await new Promise(r => setTimeout(r, 600)); // past the first backoff step
+    return message;
+  });
+  expect(outcome).toContain("upload aborted");
+  expect(server.state.objects.get("test-bucket/doc.txt")?.body.toString()).toBe("VERSION-2");
+});
+
 test("WS drop mid-multipart triggers server-side abortMultipart cleanup", async ({ page }) => {
   // Simulate the network disappearing after the first part successfully
   // lands. Without server-side cleanup, S3 would retain the orphan multipart

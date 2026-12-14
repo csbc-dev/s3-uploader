@@ -95,6 +95,21 @@ export interface S3RequestOptions {
   prefix?: string;
   contentType?: string;
   /**
+   * Byte length the browser declared for the file being uploaded, on
+   * `presignUpload` and `initiateMultipart` — so a provider wrapper can refuse
+   * an oversized upload before a URL is minted. It is the client's claim, not a
+   * measurement: pair it with `S3CoreOptions.verifyObject` when the limit must
+   * hold against a client that lies.
+   */
+  size?: number;
+  /**
+   * `Content-Disposition` S3 should answer the presigned GET with (signed into
+   * the URL as `response-content-disposition`). Overrides
+   * `AwsS3ProviderOptions.downloadContentDisposition`. Like
+   * `expiresInSeconds`, `S3Core` never sets it.
+   */
+  responseContentDisposition?: string;
+  /**
    * Presigned-URL lifetime in seconds. Honoured by `AwsS3Provider`, but NOT
    * driven by `S3Core` — `S3Core._baseRequestOptions()` never sets it, so in
    * the standard Shell→Core flow the provider's `defaultExpiresInSeconds`
@@ -123,15 +138,31 @@ export interface MultipartPartUrl {
 }
 
 /**
- * Server response for a multipart-init request. Contains everything the
- * browser needs to upload all parts and (server-side) finalize.
+ * Server response for a multipart-init request.
+ *
+ * `parts` holds signed URLs for the FIRST parts only (`parts.length` may be
+ * smaller than `partCount`): the whole list for a large file does not fit the
+ * 1 MiB frame limit of `@wc-bindable/remote`, and the tail of it would expire
+ * before its turn anyway. The browser derives the remaining parts from
+ * `partSize` / `partCount` and signs each through `signMultipartPart` when its
+ * turn comes.
  */
 export interface MultipartInit {
   uploadId: string;
   partSize: number;
+  /** Number of parts the upload consists of. `completeMultipart` requires all of them. */
+  partCount: number;
   parts: MultipartPartUrl[];
-  /** Mirrors the resolved key (with prefix) for the upload. */
+  /** The key as requested — without the prefix. */
   key: string;
+}
+
+/** What `IS3Provider.headObject` reports about a stored object. */
+export interface S3ObjectHead {
+  size: number;
+  /** ETag with the surrounding quotes stripped. */
+  etag?: string;
+  contentType?: string;
 }
 
 /**
@@ -157,15 +188,33 @@ export interface IS3Provider {
   presignPart(key: string, uploadId: string, partNumber: number, opts: S3RequestOptions): Promise<PresignedUpload>;
   completeMultipart(key: string, uploadId: string, parts: MultipartPart[], opts: S3RequestOptions): Promise<{ etag: string }>;
   abortMultipart(key: string, uploadId: string, opts: S3RequestOptions): Promise<void>;
+  /**
+   * Look at the stored object. Optional; required only by
+   * `S3CoreOptions.verifyObject`. Rejects when the object does not exist.
+   */
+  headObject?(key: string, opts: S3RequestOptions): Promise<S3ObjectHead>;
+  /**
+   * The full object key a request for `key` is stored under. Optional: without
+   * it `S3Core` joins `opts.prefix` and `key` with one slash, as
+   * `AwsS3Provider` does. Implement it if your provider maps keys differently.
+   */
+  resolveKey?(key: string, opts: S3RequestOptions): string;
 }
 
 /**
  * Context passed to post-process hooks after the browser confirms upload.
  * Hooks run server-side and may perform DB inserts, virus scans, thumbnailing, etc.
+ *
+ * `etag` (single PUT), `size` and `contentType` are what the browser REPORTED,
+ * unless the Core was created with `verifyObject: true` — then they are read
+ * from the stored object.
  */
 export interface PostProcessContext {
   bucket: string;
+  /** The key as requested — without the prefix. Feed this to Core commands. */
   key: string;
+  /** Where the object is stored: prefix and key. Use this outside the Core. */
+  objectKey: string;
   etag?: string;
   size?: number;
   contentType?: string;
@@ -188,6 +237,29 @@ export type PostProcessHook = (ctx: PostProcessContext) => Promise<void> | void;
  */
 export interface PostProcessOptions {
   fatal?: boolean;
+}
+
+/** Options for the `S3Core` constructor. */
+export interface S3CoreOptions {
+  /**
+   * Look at the stored object (`IS3Provider.headObject`) before running the
+   * post-process hooks, and hand them its real size, ETag and content type.
+   * The upload is rejected when the object is missing or its size differs from
+   * the declared one. Costs one request per upload and needs `s3:GetObject`.
+   * Default `false`.
+   */
+  verifyObject?: boolean;
+}
+
+/** Core inputs a browser may not set unless the server opts in. */
+export type S3RestrictedInput = "bucket" | "prefix";
+/** Core commands a browser may not invoke unless the server opts in. */
+export type S3RestrictedCommand = "requestDownload" | "deleteObject";
+
+/** What `S3Core.withClientAccess` opens to the browser. */
+export interface S3ClientAccess {
+  inputs?: readonly S3RestrictedInput[];
+  commands?: readonly S3RestrictedCommand[];
 }
 
 export interface S3Error {
@@ -238,6 +310,7 @@ export type WcsS3AnyError = S3Error | Error | SerializedError | null;
 export interface WcsS3CoreValues {
   url: string;
   key: string;
+  objectKey: string;
   etag: string;
   progress: S3Progress;
   loading: boolean;

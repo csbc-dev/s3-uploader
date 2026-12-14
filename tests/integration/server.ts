@@ -4,7 +4,7 @@
  * Serves three things over a single HTTP listener:
  *   1. A mock S3 endpoint at `/<bucket>/<key>` that handles single PUT/GET/DELETE
  *      and the multipart Initiate / Upload Part / Complete / Abort flows.
- *      No SigV4 verification — the presigned URL is treated as opaque.
+ *      Every request must carry a valid SigV4 signature, as on real S3.
  *   2. The test client HTML at `/client.html`.
  *   3. Built workspace files at `/packages/...` (so the importmap resolves).
  *
@@ -22,6 +22,9 @@ import type { ServerTransport, ServerMessage, ClientMessage } from "@wc-bindable
 import { S3Core } from "../../dist/core/S3Core.js";
 import { AwsS3Provider } from "../../dist/providers/AwsS3Provider.js";
 import { resolveSafeStaticPath, isAllowedPackageAsset } from "./staticPath.js";
+import { hasValidSignature } from "./verifySigV4.js";
+
+const CREDENTIALS = { accessKeyId: "TEST", secretAccessKey: "TEST" };
 
 // ---------------------------------------------------------------------------
 // In-memory blob store + multipart bookkeeping
@@ -176,6 +179,12 @@ function tryHandleS3(state: ServerState, req: http.IncomingMessage, res: http.Se
   const fullKey = objectKey(bucket, key);
   const q = parsedUrl.searchParams;
   const method = req.method ?? "GET";
+
+  if (!hasValidSignature(req, CREDENTIALS.secretAccessKey)) {
+    readBody(req).catch(() => {}).then(() => send(res, 403, { "Content-Type": "application/xml" },
+      `<Error><Code>SignatureDoesNotMatch</Code><Message>${method} ${parsedUrl.pathname}</Message></Error>`));
+    return true;
+  }
 
   // Multipart: initiate
   if (method === "POST" && q.has("uploads")) {
@@ -391,13 +400,6 @@ export function startServer(port: number): Promise<RunningServer> {
 
     const wss = new WebSocketServer({ server: httpServer });
 
-    // Fixed fake credentials — real S3 verifies these but our mock does not.
-    const provider = new AwsS3Provider({
-      region: "us-east-1",
-      credentials: { accessKeyId: "TEST", secretAccessKey: "TEST" },
-      endpoint: undefined, // patched per-connection below once we know the listening port
-      forcePathStyle: true,
-    });
     let resolvedEndpoint = "";
 
     wss.on("connection", (ws) => {
@@ -409,7 +411,7 @@ export function startServer(port: number): Promise<RunningServer> {
       // listening port (which may have been chosen by the OS via port 0).
       const connProvider = new AwsS3Provider({
         region: "us-east-1",
-        credentials: { accessKeyId: "TEST", secretAccessKey: "TEST" },
+        credentials: CREDENTIALS,
         endpoint: resolvedEndpoint,
         forcePathStyle: true,
       });
@@ -447,9 +449,6 @@ export function startServer(port: number): Promise<RunningServer> {
       const addr = httpServer.address();
       const actualPort = typeof addr === "object" && addr ? addr.port : port;
       resolvedEndpoint = `http://localhost:${actualPort}`;
-      // Silence the unused-variable warning on `provider` — kept around in case
-      // a future test wants to share a single instance across connections.
-      void provider;
       resolve({
         port: actualPort,
         state,

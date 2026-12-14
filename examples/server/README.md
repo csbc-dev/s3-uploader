@@ -132,11 +132,10 @@ as the AWS list in the [examples README](../README.md#s3-bucket-cors).
   multipart leaves orphan parts in S3 (which you keep paying for) — the client
   cannot reach `abortMultipart` through a dead control channel, so this
   server-side hook is the only path that actually cancels.
-- **`ScopedS3Core extends S3Core`** pins `bucket` and `prefix` server-side.
-  They are wcBindable *inputs*, so a client could otherwise mirror
-  `<s3-uploader bucket="…">` into the Core and escape its namespace or target
-  another bucket. The overridden setters ignore the client value — the security
-  boundary the README's "Security — your responsibilities" section requires.
+- **`bucket` and `prefix` are set on the Core, and stay there.** `S3Core` refuses
+  both when they come from the browser, so a client can neither escape its
+  namespace nor target another bucket. See "What the browser may reach" in the
+  [package README](../../README.md#what-the-browser-may-reach).
 - **Per-connection prefix** stands in for per-user scoping. In production you'd
   derive it from the authenticated session during the WS upgrade.
 - **`registerPostProcess` hook** runs after the browser confirms completion.
@@ -147,9 +146,10 @@ as the AWS list in the [examples README](../README.md#s3-bucket-cors).
 
 This demo is deliberately minimal. Before exposing it to real users, also:
 
-- **Authenticate the WebSocket upgrade** (`wss.on("upgrade", …)`) — the bare
-  `WebSocketServer` accepts anyone who can reach the port.
-- **Validate `key`** (reject `..`, control chars, absolute paths, overlong keys).
+- **Authenticate the HTTP upgrade** — the bare `WebSocketServer` accepts anyone
+  who can reach the port. The handler goes on the HTTP server, not on `wss`; see
+  the [package README](../../README.md#security--your-responsibilities).
+- **Validate `key`** (control chars, overlong keys).
 - **Constrain `content-type`** and **enforce a max file size** — wrap
   `IS3Provider` and throw from `presignUpload` / `initiateMultipart` before any
   URL is minted. See the README's "Extension points" recipe.

@@ -32,5 +32,5 @@ export type {
   S3ObjectMetadata, S3Progress, PostProcessHook, PostProcessContext,
   PostProcessOptions, S3Error, SerializedError, WcsS3AnyError,
   MultipartInit, MultipartPartUrl, MultipartPart,
-  WcsS3CoreValues,
+  WcsS3CoreValues, S3CoreOptions, S3ClientAccess, S3RestrictedInput, S3RestrictedCommand, S3ObjectHead,
 } from "./types.js";

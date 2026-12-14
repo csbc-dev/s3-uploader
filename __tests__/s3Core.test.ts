@@ -307,23 +307,24 @@ describe("S3Core", () => {
     expect(seen).toEqual([]);
   });
 
-  it("abort drops in-flight uploads silently (stale generation)", async () => {
+  it("a complete() overtaken by abort() rejects instead of reporting success", async () => {
     await core.requestUpload("k1", 100);
     core.abort();
     expect(core.uploading).toBe(false);
     expect(core.progress.phase).toBe("idle");
-    // Stale completion is dropped without throwing.
-    // (We cannot call complete because uploading=false fails the precheck —
-    // verify by starting a new upload and ensuring generation skip works.)
+    // (We cannot call complete on k1 because uploading=false fails the
+    // precheck — start a new upload and bump the generation mid-hook.)
     await core.requestUpload("k2", 100);
     const slowHook = vi.fn(async () => {
       // Bump generation mid-hook.
       core.abort();
     });
     core.registerPostProcess(slowHook);
-    const url = await core.complete("k2", "e");
+    await expect(core.complete("k2", "e")).rejects.toThrow(/complete\(\) superseded/);
     expect(slowHook).toHaveBeenCalled();
-    expect(url).toBe(""); // stale generation -> empty
+    // Not published: the element is idle, not failed.
+    expect(core.error).toBeNull();
+    expect(core.completed).toBe(false);
   });
 
   it("abort() after a successful upload clears completed=true", async () => {
@@ -628,7 +629,7 @@ describe("S3Core", () => {
   describe("gen mismatch on complete keeps state consistent for the next upload", () => {
     // Regression guard: when a `complete()` call races a newer `requestUpload()`
     // (either because a slow hook overshot, or a concurrent consumer reset
-    // the element), the stale finalizer returns "" but must NOT flip the
+    // the element), the stale finalizer rejects and must NOT flip the
     // element's `completed` flag. Leaving `completed=true` from the stale
     // run would lie to any binding subscribed to `s3-uploader:completed-changed`
     // about the newer upload's state, and a subsequent `complete()` on the
@@ -641,8 +642,7 @@ describe("S3Core", () => {
       // the minimal way to increment `_generation` without starting a new run.
       const slowHook = vi.fn(async () => { core.abort(); });
       const dispose = core.registerPostProcess(slowHook);
-      const staleUrl = await core.complete("stale", "etag-stale");
-      expect(staleUrl).toBe("");
+      await expect(core.complete("stale", "etag-stale")).rejects.toThrow(/superseded/);
       // Critically: the stale finalizer must NOT have set completed=true.
       // The abort() inside the hook sets uploading/loading back to false and
       // we expect completed to remain false — so the next upload starts from
@@ -962,10 +962,10 @@ describe("S3Core", () => {
       await new Promise(r => setTimeout(r, 0));
       const second = await core.requestUpload("key-b", 20);
       expect(second.url).toContain("key-b");
-      // Now release the stalled first call. It should resolve but not touch
+      // Now release the stalled first call. It must reject without touching
       // uploading/singleUpload state — the second upload owns the slot.
       releaseFirst();
-      await first;
+      await expect(first).rejects.toThrow(/requestUpload superseded/);
       // Core is tracking the SECOND upload, not the first.
       expect(core.uploading).toBe(true);
       expect(core.key).toBe("key-b");

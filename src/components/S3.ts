@@ -4,7 +4,7 @@ import {
   MultipartInit, MultipartPart, MultipartPartUrl,
 } from "../types.js";
 import type { WcsS3AnyError } from "../types.js";
-import { S3Core } from "../core/S3Core.js";
+import { S3Core, S3_FULL_CLIENT_DECLARATION } from "../core/S3Core.js";
 import { retryWithBackoff, defaultPutRetryPolicy, PutHttpError } from "../retry.js";
 import { normaliseError } from "../normaliseError.js";
 import {
@@ -14,6 +14,7 @@ import {
   SHELL_PENDING_LIMIT_ERROR_CODE,
   type RemoteCoreProxy,
   type ClientTransport,
+  type ServerMessage,
 } from "@wc-bindable/remote";
 import { bind } from "@wc-bindable/core";
 import { doPutOnce, cancelXhrs } from "./xhrUploader.js";
@@ -110,6 +111,91 @@ function isRemoteLayerFailure(error: unknown): boolean {
   return code.startsWith(PROTOCOL_CODE_PREFIX) && code !== REMOTE_THROW_CODE;
 }
 
+/** Names a server may or may not have opened — see `S3Core.withClientAccess`. */
+const OPTIONAL_INPUTS = namesOnlyIn(S3_FULL_CLIENT_DECLARATION.inputs, S3Core.wcBindable.inputs);
+const OPTIONAL_COMMANDS = namesOnlyIn(S3_FULL_CLIENT_DECLARATION.commands, S3Core.wcBindable.commands);
+
+function namesOnlyIn(
+  wide: ReadonlyArray<{ readonly name: string }> = [],
+  narrow: ReadonlyArray<{ readonly name: string }> = [],
+): readonly string[] {
+  const known = new Set(narrow.map(entry => entry.name));
+  return wide.map(entry => entry.name).filter(name => !known.has(name));
+}
+
+/**
+ * The Shell's proxy declares the widest surface a server can open, and most
+ * servers open less. That difference is configuration, not a version mismatch,
+ * so the optional names are filled in before the proxy compares fingerprints;
+ * otherwise every correctly locked-down server would log a "fingerprint
+ * mismatch" warning per connection. Any other difference still warns.
+ */
+function withOptionalSurface(message: ServerMessage): ServerMessage {
+  const fingerprint = (message as { declarationFingerprint?: { inputs?: unknown; commands?: unknown } }).declarationFingerprint;
+  if (!fingerprint || !Array.isArray(fingerprint.inputs) || !Array.isArray(fingerprint.commands)) return message;
+  const fill = (names: unknown[], optional: readonly string[]): unknown[] => [...new Set([...names, ...optional])].sort();
+  return {
+    ...message,
+    declarationFingerprint: {
+      ...fingerprint,
+      inputs: fill(fingerprint.inputs, OPTIONAL_INPUTS),
+      commands: fill(fingerprint.commands, OPTIONAL_COMMANDS),
+    },
+  } as ServerMessage;
+}
+
+const UNDECLARED_INPUT_CODE = "WC_BINDABLE_UNDECLARED_INPUT";
+
+/** Say what a refused `bucket` / `prefix` means, keeping the code. */
+function explainRefusedInput(name: string, error: unknown): unknown {
+  if ((error as { code?: unknown } | null)?.code !== UNDECLARED_INPUT_CODE || !OPTIONAL_INPUTS.includes(name)) return error;
+  return Object.assign(
+    new Error(
+      `[@csbc-dev/s3-uploader] the server does not let the browser set "${name}"; its own value stays in effect. `
+      + `Remove the attribute, or open the input on the server with S3Core.withClientAccess().`,
+    ),
+    { code: UNDECLARED_INPUT_CODE },
+  );
+}
+
+/**
+ * One `upload()` from start to settlement. Everything that stops or accounts
+ * for an upload hangs off this object rather than off the element, so a run
+ * that was cancelled stays cancelled. Element-level flags cannot guarantee
+ * that: re-inserting the element used to reset them, and the old run — asleep
+ * in a retry backoff — woke up, saw no abort, and PUT its file over the new one.
+ */
+interface UploadRun {
+  readonly window: ErrorWindow;
+  /** Stops the data plane: no new XHR, no further retry, no backoff sleep. */
+  readonly stop: AbortController;
+  readonly xhrs: Set<XMLHttpRequest>;
+  /** Bytes sent per part, for the total progress of a multipart upload. */
+  readonly loaded: Map<number, number>;
+  /** Settles the run's promise without waiting for the server. */
+  readonly cancel: (reason: Error) => void;
+  /** `abort()` or a disconnect ended the run; nothing it does later counts. */
+  cancelled: boolean;
+  /** The Core command in flight whose outcome decides the run, if any. */
+  awaiting: "request" | "complete" | null;
+  /**
+   * Set once the outcome has been (or is being) announced, while the promise
+   * has not settled yet. A start requested then is for the NEXT upload.
+   */
+  outcome: "completed" | "failed" | null;
+}
+
+/** A start requested after the current run's outcome was announced. */
+interface QueuedStart {
+  file: Blob | null;
+  readonly triggered: boolean;
+  cancelled: boolean;
+  promise: Promise<string | null>;
+}
+
+const uploadAborted = (): Error => new Error("[@csbc-dev/s3-uploader] upload aborted.");
+const noop = (): void => {};
+
 /**
  * Per-connection state the Shell needs to tell the producer's `sync`
  * snapshot apart from live `update` frames. Written by the transport
@@ -156,6 +242,15 @@ interface ErrorWindow extends CoreErrorWindow {
 }
 
 /**
+ * A part the server has not signed yet. `expiresAt: 0` makes `_putPart` fetch
+ * its URL before the first PUT, the way it refreshes one that has expired.
+ */
+function unsignedPart(index: number, partSize: number, totalSize: number): MultipartPartUrl {
+  const start = index * partSize;
+  return { partNumber: index + 1, url: "", range: [start, Math.min(start + partSize, totalSize)], expiresAt: 0 };
+}
+
+/**
  * Browser shell. Selects a file (via the `file` JS property) and uploads it
  * **directly** to S3 using a presigned URL obtained from the Core. The
  * payload never crosses the WebSocket — only signing requests, progress
@@ -188,7 +283,9 @@ export class S3 extends HTMLElement {
       ...S3Core.wcBindable.properties,
       { name: "trigger", event: "s3-uploader:trigger-changed" },
     ],
-    inputs: S3Core.wcBindable.inputs,
+    // The element's own inputs, not a statement about the server: a remote
+    // Core refuses `bucket` / `prefix` unless the server opened them.
+    inputs: S3_FULL_CLIENT_DECLARATION.inputs,
     commands: [
       { name: "upload", async: true },
       { name: "abort" },
@@ -198,7 +295,7 @@ export class S3 extends HTMLElement {
     // Only the attributes whose change must propagate immediately into the
     // Core (bucket/prefix/contentType) are observed. The numeric tuning
     // attributes (`multipart-threshold`, `multipart-concurrency`,
-    // `put-retries`) are read on-demand from their getters at upload start,
+    // `put-retries`, `put-stall-timeout`) are read on-demand from their getters at upload start,
     // so observing them would just allocate `attributeChangedCallback`
     // invocations the runtime then no-ops on. They were previously listed
     // here without a matching callback branch, which read as "we sync
@@ -221,10 +318,6 @@ export class S3 extends HTMLElement {
   private _trigger: boolean = false;
   private _file: Blob | null = null;
   private _explicitKey: string = "";
-  /** Active XHRs; multiple during multipart, single during direct PUT. */
-  private _xhrs: Set<XMLHttpRequest> = new Set();
-  /** Accumulated bytes across all in-flight parts for total progress. */
-  private _multipartLoaded: Map<number, number> = new Map();
   private _errorState: S3ElementError = null;
   private _hasLocalError: boolean = false;
   /**
@@ -280,10 +373,14 @@ export class S3 extends HTMLElement {
    * that has already been reported, so it must not add a second event.
    */
   private _connectionFailureSeq: number = 0;
-  /** Set true when abort() runs so part workers can short-circuit. */
-  private _aborted: boolean = false;
   /** The currently-running upload(), if any. Used to serialize re-entry. */
   private _currentUpload: Promise<string | null> | null = null;
+  /** State of the run behind `_currentUpload`. */
+  private _run: UploadRun | null = null;
+  /** The next upload, requested after the current run's outcome was announced. */
+  private _queued: QueuedStart | null = null;
+  /** Resolves once the current run has let go of its slot and of `trigger`. */
+  private _tail: Promise<void> = Promise.resolve();
   /**
    * Monotonic counter bumped on every `upload()` start. The `.then(cleanup)`
    * guard uses this (in addition to Promise identity) to determine whether
@@ -317,6 +414,20 @@ export class S3 extends HTMLElement {
     super();
     // In remote mode the Core lives on the server. The browser only ever
     // talks to it through the proxy, so we never instantiate a local S3Core.
+
+    // `completed` is announced while the run's promise is still pending (the
+    // command's reply follows the property update). Note it before any
+    // listener of the page runs, so that "next file on completed" starts the
+    // next file instead of being taken for a repeated click.
+    //
+    // Only a run that waits for its completion can have completed: the `true`
+    // of an upload the user aborted a moment too late can still arrive after
+    // the next one has started.
+    this.addEventListener("s3-uploader:completed-changed", (e) => {
+      const run = this._run;
+      if (e.target !== this || (e as CustomEvent).detail !== true) return;
+      if (run?.awaiting === "complete") run.outcome = "completed";
+    }, { capture: true });
   }
 
   private _initRemote(): void {
@@ -336,8 +447,8 @@ export class S3 extends HTMLElement {
       if (failed) return;
       failed = true;
       if (this._ws !== ws) return;
-      // Hard-stop any in-flight upload: mark aborted so the worker pool's
-      // !_aborted guard exits the loop, and cancel every running XHR.
+      // Hard-stop any in-flight upload: stop its workers and retries and
+      // cancel every running XHR.
       // Without this, a WS drop mid-multipart leaves the browser PUTting
       // parts to S3 over a dead control channel — the bandwidth waste is bad
       // enough, but the real problem is that completeMultipart() eventually
@@ -345,8 +456,10 @@ export class S3 extends HTMLElement {
       // so S3 keeps the orphan parts. Server-side cleanup (Core.abort on
       // ws.close — see README) does the actual S3 cancellation; this path
       // just stops the client from making it worse.
-      this._aborted = true;
-      this._cancelXhrs();
+      if (this._run) {
+        this._stopDataPlane(this._run);
+        if (!this._run.cancelled) this._run.outcome = "failed";
+      }
       // This drop is the one failure reported for whatever is in flight:
       // the cancelled XHRs reject with "upload aborted.", and
       // `_disposeRemote()` below rejects every pending RPC / `setWithAck`
@@ -363,9 +476,9 @@ export class S3 extends HTMLElement {
       // stays non-null — so `_isRemote` stays true, subsequent upload() calls
       // route to the dead proxy with `timeoutMs: 0`, and the caller waits
       // forever for an ack that will never come. Disposing here flips the
-      // element into a well-defined "remote unavailable" state; the next
-      // upload() throws immediately ("no core attached"), and a
-      // disconnect/reconnect DOM cycle cleanly re-enters `_initRemote()`.
+      // element into a well-defined "remote unavailable" state, from which
+      // the next upload() (`_reconnectIfDropped`) or a disconnect/reconnect
+      // DOM cycle cleanly re-enters `_initRemote()`.
       this._disposeRemote();
     };
     this._currentOnFail = onFail;
@@ -516,7 +629,7 @@ export class S3 extends HTMLElement {
         }
         session.applyingSync = true;
         try {
-          handler(message);
+          handler(withOptionalSurface(message));
         } finally {
           session.applyingSync = false;
           session.synced = true;
@@ -590,14 +703,19 @@ export class S3 extends HTMLElement {
     // so a throwing `createRemoteCoreProxy` (its initial `sync` send can
     // fail) leaves neither field set.
     const session: RemoteSession = { synced: false, applyingSync: false };
-    this._proxy = createRemoteCoreProxy(S3Core.wcBindable, this._observeSyncFrames(transport, session));
+    this._proxy = createRemoteCoreProxy(S3_FULL_CLIENT_DECLARATION, this._observeSyncFrames(transport, session));
     this._remoteSession = session;
     this._unbind = bind(this._proxy, (name, value) => {
       this._remoteValues[name] = value;
       if (name === "error" && value != null) {
         // Count a Core publish (see `_remoteErrorSeq` for what is left out:
         // `null`, the `sync` snapshot and the updates delivered with it).
-        if (this._countsAsCorePublish(session)) this._remoteErrorSeq++;
+        if (this._countsAsCorePublish(session)) {
+          this._remoteErrorSeq++;
+          // While the run waits for a command, the Core's error is that
+          // command's: the rejection follows, and the run is over.
+          if (this._run?.awaiting && !this._run.cancelled) this._run.outcome = "failed";
+        }
         // A non-null remote error — published or synced — supersedes an
         // older local error so `el.error` agrees with the event dispatched
         // below; otherwise the getter's `_hasLocalError` branch would keep
@@ -615,7 +733,9 @@ export class S3 extends HTMLElement {
       /* v8 ignore stop */
     });
     // Push attribute-derived inputs to the server so the Core knows which
-    // bucket/prefix/contentType to sign against.
+    // bucket/prefix/contentType to sign against. The server decides: unless it
+    // opened `bucket` / `prefix` (`S3Core.withClientAccess`) it refuses them
+    // and keeps its own values, and the refusal is dispatched as an error.
     //
     // Sync is gated on `hasAttribute`, NOT on the value being truthy. An
     // explicit `prefix=""` is a legitimate way to override a server-side
@@ -636,10 +756,10 @@ export class S3 extends HTMLElement {
     // (see `_remoteErrorSeq`).
     const since = this._errorWindow();
     if (this.hasAttribute("bucket")) {
-      this._proxy!.setWithAck("bucket", this.bucket).catch((e: unknown) => this._setRpcErrorState(e, since));
+      this._proxy!.setWithAck("bucket", this.bucket).catch((e: unknown) => this._setRpcErrorState(explainRefusedInput("bucket", e), since));
     }
     if (this.hasAttribute("prefix")) {
-      this._proxy!.setWithAck("prefix", this.prefix).catch((e: unknown) => this._setRpcErrorState(e, since));
+      this._proxy!.setWithAck("prefix", this.prefix).catch((e: unknown) => this._setRpcErrorState(explainRefusedInput("prefix", e), since));
     }
     if (this.hasAttribute("content-type")) {
       this._proxy!.setWithAck("contentType", this.contentType).catch((e: unknown) => this._setRpcErrorState(e, since));
@@ -727,6 +847,20 @@ export class S3 extends HTMLElement {
     this.setAttribute("put-retries", String(value));
   }
 
+  /**
+   * Milliseconds without any upload progress after which a PUT is given up and
+   * retried. 0 (the default) waits for as long as the browser does.
+   */
+  get putStallTimeout(): number {
+    const v = this.getAttribute("put-stall-timeout");
+    const n = v != null ? Number(v) : NaN;
+    // Above 2^31 - 1 a timer fires at once instead of late.
+    return Number.isFinite(n) && n > 0 ? Math.min(n, 2 ** 31 - 1) : 0;
+  }
+  set putStallTimeout(value: number) {
+    this.setAttribute("put-stall-timeout", String(value));
+  }
+
   // --- JS-only properties ---
 
   get file(): Blob | null { return this._file; }
@@ -760,6 +894,12 @@ export class S3 extends HTMLElement {
   }
 
   // --- Output state ---
+
+  /** Where the object is stored: the server's prefix and the key. */
+  get objectKey(): string {
+    if (this._isRemote) return (this._remoteValues.objectKey as string) ?? "";
+    return this._core?.objectKey ?? "";
+  }
 
   get url(): string {
     if (this._isRemote) return (this._remoteValues.url as string) ?? "";
@@ -840,6 +980,10 @@ export class S3 extends HTMLElement {
    *   1. An upload is already in flight (`_currentUpload` is non-null).
    *   2. `trigger` is already `true` (flip from true→true).
    *
+   * An upload whose outcome has been announced is not "in flight" in this
+   * sense: `trigger = true` from a `completed` or `error` listener starts the
+   * next upload as soon as the finished one has settled (see `_queueNext`).
+   *
    * Assigning `false` is always a no-op for the command side (the falling
    * edge is reserved for the completion handler below to reset the flag).
    *
@@ -873,14 +1017,25 @@ export class S3 extends HTMLElement {
       // property; since the property value does not change (and no fresh
       // upload is started), emitting it would be misleading. This is
       // documented in the README's `<s3-uploader>` property table.
-      if (this._currentUpload) return;
-      this._trigger = true;
-      this.dispatchEvent(new CustomEvent("s3-uploader:trigger-changed", { detail: true, bubbles: true }));
-      this.upload().catch(() => {}).finally(() => {
-        this._trigger = false;
-        this.dispatchEvent(new CustomEvent("s3-uploader:trigger-changed", { detail: false, bubbles: true }));
-      });
+      if (this._queued) return;
+      if (this._currentUpload) {
+        if (this._run?.outcome) this._queueNext(true).catch(noop);
+        return;
+      }
+      this._startTriggered(() => this.upload()).catch(noop);
     }
+  }
+
+  /** Run `start` with `trigger` raised until the upload settles. */
+  private _startTriggered(start: () => Promise<string | null>): Promise<string | null> {
+    this._trigger = true;
+    this.dispatchEvent(new CustomEvent("s3-uploader:trigger-changed", { detail: true, bubbles: true }));
+    const promise = start();
+    this._tail = promise.then(noop, noop).then(() => {
+      this._trigger = false;
+      this.dispatchEvent(new CustomEvent("s3-uploader:trigger-changed", { detail: false, bubbles: true }));
+    });
+    return promise;
   }
 
   // --- Methods ---
@@ -1039,9 +1194,14 @@ export class S3 extends HTMLElement {
    * is called (e.g. a rapid double-trigger, or `trigger=true` firing twice
    * from a bound checkbox), we return the existing in-flight promise rather
    * than abort-and-replace. This matches the `trigger=true` setter's
-   * semantics and prevents the two workers from sharing `_xhrs` /
-   * `_multipartLoaded` state or leaking a half-initialised multipart
+   * semantics and prevents two uploads from sharing the Core's single upload
+   * session or leaking a half-initialised multipart
    * uploadId on S3 (Core's `_multipart` slot is single-valued).
+   *
+   * The exception is a call made once the outcome has been announced — from a
+   * `completed` or `error` listener, typically. The promise of that run is
+   * still pending for a moment, but the call can only mean the next upload, so
+   * it is started right after (`_queueNext`) and gets a promise of its own.
    *
    * Consumers who genuinely want to cancel an in-flight upload and restart
    * with new inputs MUST await the in-flight promise's settlement before
@@ -1062,21 +1222,62 @@ export class S3 extends HTMLElement {
    * reuse the `await … .catch(() => {})` pattern above before each fresh start.
    */
   async upload(): Promise<string | null> {
+    if (this._queued) return this._queued.promise;
     if (this._currentUpload) {
+      if (this._run?.outcome) return this._queueNext(false);
       // Return the in-flight promise directly. The caller's expectation
       // "please upload" is already satisfied by the in-flight run; duplicate
       // re-entry should resolve to the same outcome, not blow away and
-      // restart (which used to race `_xhrs` and leak multipart uploadIds).
+      // restart (which used to race XHR state and leak multipart uploadIds).
       return this._currentUpload;
     }
+    return this._start(this._file);
+  }
 
-    const file = this._file;
+  /**
+   * Start the upload requested after the current run's outcome was announced,
+   * once that run has settled. The file is taken now, because the caller has just set it.
+   * One upload is queued at most; asking again returns the same promise.
+   */
+  private _queueNext(triggered: boolean): Promise<string | null> {
+    const queued = { file: this._file, triggered, cancelled: false } as QueuedStart;
+    queued.promise = this._tail.then(() => {
+      if (queued.cancelled) throw uploadAborted();
+      this._queued = null;
+      const start = (): Promise<string | null> => this._start(queued.file);
+      return triggered ? this._startTriggered(start) : start();
+    });
+    this._queued = queued;
+    return queued.promise;
+  }
+
+  /**
+   * Open a new connection if the previous one dropped. Dropping disposes the
+   * proxy (`onFail`), and nothing else brings it back short of re-inserting the
+   * element — an idle socket cut by a proxy would leave the page unable to
+   * upload for good. Only an upload does this, not a timer: the element has
+   * nothing to say to the server in between.
+   */
+  private _reconnectIfDropped(): void {
+    if (this._isRemote || this._core || !this.isConnected) return;
+    if (!_getInternalConfig().remote.enableRemote) return;
+    this._initRemote();
+  }
+
+  private async _start(file: Blob | null): Promise<string | null> {
     if (!file) {
       const err = new Error("[@csbc-dev/s3-uploader] file is required. Set the .file property before triggering upload.");
       this._setErrorState(err);
       throw err;
     }
-    this._aborted = false;
+    // A failure the Shell reported (a PUT, say) belongs to the run it ended.
+    this._clearErrorState();
+    try {
+      this._reconnectIfDropped();
+    } catch (e: unknown) {
+      this._setErrorState(e);
+      throw e;
+    }
     const key = this._deriveKey(file);
     const contentType = this.contentType || file.type || undefined;
 
@@ -1087,16 +1288,32 @@ export class S3 extends HTMLElement {
     // assumption that every reject path would race the overwrite correctly —
     // the generation counter makes the ownership test deterministic.
     const myGen = ++this._uploadGeneration;
-    // The run's error window: a failure of this run is reported at most once
-    // (see `_setRpcErrorState` / `_setTransferErrorState`).
-    const run = this._errorWindow();
-    const promise = (file.size > this.multipartThreshold)
+    let cancel!: (reason: Error) => void;
+    const cancelled = new Promise<never>((_resolve, reject) => { cancel = reject; });
+    const run: UploadRun = {
+      // A failure of this run is reported at most once (see
+      // `_setRpcErrorState` / `_setTransferErrorState`).
+      window: this._errorWindow(),
+      stop: new AbortController(),
+      xhrs: new Set(),
+      loaded: new Map(),
+      cancel,
+      cancelled: false,
+      awaiting: null,
+      outcome: null,
+    };
+    this._run = run;
+    const work = (file.size > this.multipartThreshold)
       ? this._doMultipart(key, file, contentType, run)
       : this._doSingle(key, file, contentType, run);
+    // `abort()` settles the promise at once. The work may be stuck behind a
+    // command the server never answers (a post-process hook that hangs), and
+    // waiting for it would keep the slot, and with it the element, unusable.
+    const promise = Promise.race([work, cancelled]);
     this._currentUpload = promise;
     // Use .then(cleanup, cleanup) — NOT .finally() — for the bookkeeping
     // chain. promise.finally(cb) returns a *new* promise that mirrors the
-    // original's rejection; since we discard that promise, every failed
+    // original's rejection; since nobody handles that one, every failed
     // upload would otherwise surface as an unhandledrejection. The two-arg
     // .then form runs cleanup on both branches and returns a promise that
     // resolves with undefined regardless of the original outcome.
@@ -1106,15 +1323,60 @@ export class S3 extends HTMLElement {
       // both; a stale reject should NOT clear the newer slot.
       if (this._currentUpload === promise && this._uploadGeneration === myGen) {
         this._currentUpload = null;
+        this._run = null;
       }
     };
-    // `void` discards the chained promise explicitly. `clear` is intentionally
-    // exception-free today (only mutates two slots), but if a future revision
-    // ever lets it throw, the discarded chain would surface as an
-    // unhandledrejection. Marking `void` documents the intentional discard
-    // and matches the lint rule we apply to other discarded promise chains.
-    void promise.then(clear, clear);
+    this._tail = promise.then(clear, clear);
     return promise;
+  }
+
+  /** Stop a run's XHRs, retries and backoff sleeps. Its promise is left alone. */
+  private _stopDataPlane(run: UploadRun): void {
+    run.stop.abort();
+    cancelXhrs(run.xhrs);
+  }
+
+  /**
+   * End the current run (and drop a queued one) on behalf of `abort()` or a
+   * disconnect: settle its promise now and report it, unless a failure of the
+   * run has been reported already. A completed run is left to settle as such.
+   */
+  private _cancelRun(): void {
+    if (this._queued) {
+      this._queued.cancelled = true;
+      this._queued = null;
+    }
+    const run = this._run;
+    if (!run || run.cancelled || run.outcome === "completed") return;
+    run.cancelled = true;
+    this._stopDataPlane(run);
+    const err = uploadAborted();
+    run.cancel(err);
+    if (run.outcome === null) this._setTransferErrorState(err, run.window);
+  }
+
+  /**
+   * Report a failure that ends `run`. Silent for a cancelled run: `_cancelRun`
+   * has reported it, and what fails afterwards is only its consequence.
+   */
+  private _failRun(run: UploadRun, report: () => void): void {
+    if (run.cancelled) return;
+    run.outcome = "failed";
+    report();
+  }
+
+  /** Await a Core command whose outcome decides the run. */
+  private async _decidedByCore<T>(run: UploadRun, command: "request" | "complete", reply: Promise<T>): Promise<T> {
+    run.awaiting = command;
+    try {
+      const result = await reply;
+      // The upload goes on after all: the error that arrived meanwhile was not
+      // this command's (an earlier upload's, say, or server code's own).
+      if (command === "request") run.outcome = null;
+      return result;
+    } finally {
+      run.awaiting = null;
+    }
   }
 
   /**
@@ -1180,120 +1442,112 @@ export class S3 extends HTMLElement {
     this._setErrorState(error);
   }
 
-  private async _doSingle(key: string, file: Blob, contentType: string | undefined, run: ErrorWindow): Promise<string | null> {
+  private async _doSingle(key: string, file: Blob, contentType: string | undefined, run: UploadRun): Promise<string | null> {
     let presigned: PresignedUpload;
-    const requestWindow = this._errorWindow(run);
+    const requestWindow = this._errorWindow(run.window);
     try {
-      presigned = await this._requestUpload(key, file.size, contentType);
+      presigned = await this._decidedByCore(run, "request", this._requestUpload(key, file.size, contentType));
     } catch (e: unknown) {
-      this._setRpcErrorState(e, requestWindow);
+      this._failRun(run, () => this._setRpcErrorState(e, requestWindow));
       throw e;
     }
     let etag = "";
     try {
-      etag = await this._putBlob(presigned, file);
+      etag = await this._putBlob(presigned, file, run);
     } catch (e: unknown) {
       // Local XHR failure — the remote Core has no idea the PUT failed, so
       // the Shell is the only source of the error event here (unless a
       // WebSocket drop cancelled the PUT and has already been reported).
-      this._setTransferErrorState(e, run);
-      // Notify the Core so it can drop uploading state. Best-effort.
-      this._abortFireAndForget();
+      this._failRun(run, () => this._setTransferErrorState(e, run.window));
+      // Notify the Core so it can drop uploading state. Best-effort. A
+      // cancelled run has sent its abort already, and by now the Core may be
+      // working for the next one.
+      if (!run.cancelled) this._abortFireAndForget();
       throw e;
     }
-    const completeWindow = this._errorWindow(run);
+    const completeWindow = this._errorWindow(run.window);
     try {
-      const downloadUrl = await this._complete(key, etag);
-      this._clearErrorState();
+      const downloadUrl = await this._decidedByCore(run, "complete", this._complete(key, etag));
+      if (!run.cancelled) this._clearErrorState();
       return downloadUrl;
     } catch (e: unknown) {
-      this._setRpcErrorState(e, completeWindow);
+      this._failRun(run, () => this._setRpcErrorState(e, completeWindow));
       throw e;
     }
   }
 
-  private async _doMultipart(key: string, file: Blob, contentType: string | undefined, run: ErrorWindow): Promise<string | null> {
+  private async _doMultipart(key: string, file: Blob, contentType: string | undefined, run: UploadRun): Promise<string | null> {
     let init: MultipartInit;
-    const requestWindow = this._errorWindow(run);
+    const requestWindow = this._errorWindow(run.window);
     try {
-      init = await this._requestMultipart(key, file.size, contentType);
+      init = await this._decidedByCore(run, "request", this._requestMultipart(key, file.size, contentType));
     } catch (e: unknown) {
-      this._setRpcErrorState(e, requestWindow);
+      this._failRun(run, () => this._setRpcErrorState(e, requestWindow));
       throw e;
     }
     const totalSize = file.size;
-    this._multipartLoaded.clear();
+    // The server signs the first parts only; a Core older than `partCount`
+    // sent all of them.
+    const partCount = init.partCount ?? init.parts.length;
 
     // Worker pool: pull part indices from a shared cursor. Limits in-flight
     // XHRs to `multipartConcurrency` regardless of part count.
-    const completed: MultipartPart[] = new Array(init.parts.length);
-    const concurrency = Math.min(this.multipartConcurrency, init.parts.length);
+    const completed: MultipartPart[] = new Array(partCount);
+    const concurrency = Math.min(this.multipartConcurrency, partCount);
     let cursor = 0;
-    let firstError: Error | null = null;
 
     const worker = async (): Promise<void> => {
-      while (!firstError && !this._aborted) {
+      while (!run.stop.signal.aborted) {
         const idx = cursor++;
-        if (idx >= init.parts.length) return;
-        const part = init.parts[idx];
-        try {
-          const blobSlice = file.slice(part.range[0], part.range[1]);
-          const etag = await this._putPart(init.uploadId, init.key, part, blobSlice, totalSize);
-          completed[idx] = { partNumber: part.partNumber, etag };
-        } catch (e: unknown) {
-          if (!firstError) firstError = e instanceof Error ? e : new Error(String(e));
-          return;
-        }
+        if (idx >= partCount) return;
+        const part = init.parts[idx] ?? unsignedPart(idx, init.partSize, totalSize);
+        const blobSlice = file.slice(part.range[0], part.range[1]);
+        const etag = await this._putPart(init.uploadId, init.key, part, blobSlice, totalSize, run);
+        completed[idx] = { partNumber: part.partNumber, etag };
       }
     };
 
-    const workers: Promise<void>[] = [];
-    for (let i = 0; i < concurrency; i++) workers.push(worker());
-    await Promise.all(workers);
-
-    if (this._aborted || firstError) {
-      // Cancel any still-running XHRs (rare race) and tell the server to clean up.
-      this._cancelXhrs();
-      this._abortMultipartFireAndForget(key, init.uploadId);
-      const err = firstError ?? new Error("[@csbc-dev/s3-uploader] upload aborted.");
-      // Every failure that lands here is the Shell's own: a part PUT, or a
-      // part re-sign (`signMultipartPart` never publishes on the Core's
-      // `error`), or an abort. When a WebSocket drop is what aborted the run,
-      // `onFail` has already reported it — and that event names the real
-      // cause, which a generic "upload aborted" would hide — so
+    try {
+      // Rejects with the first part that fails for good. The others are
+      // stopped rather than awaited: they may sit in a PUT that S3 never
+      // answers, and the failure would never be reported.
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      if (run.stop.signal.aborted) throw uploadAborted();
+    } catch (e: unknown) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      this._stopDataPlane(run);
+      // Tell the server to clean up. Every failure that lands here is the
+      // Shell's own: a part PUT, or a part signing (`signMultipartPart` never
+      // publishes on the Core's `error`), or an abort. When a WebSocket drop is
+      // what stopped the run, `onFail` has already reported it — and that event
+      // names the real cause, which a generic "upload aborted" would hide — so
       // `_setTransferErrorState` stays silent then. We still throw so the
       // upload promise rejects.
-      //
-      // This used to skip the dispatch whenever `_hasLocalError` was set or
-      // the remote `error` slot was non-null. `_hasLocalError` stays set
-      // after a failed run until a successful one, so the next failed
-      // multipart run (local or remote) reported nothing at all; and the
-      // remote-slot check assumed a part re-sign failure is published by
-      // the Core, which it is not.
-      this._setTransferErrorState(err, run);
+      if (!run.cancelled) this._abortMultipartFireAndForget(key, init.uploadId);
+      this._failRun(run, () => this._setTransferErrorState(err, run.window));
       throw err;
     }
 
-    const completeWindow = this._errorWindow(run);
+    const completeWindow = this._errorWindow(run.window);
     try {
-      const downloadUrl = await this._completeMultipart(key, init.uploadId, completed);
-      this._clearErrorState();
+      const downloadUrl = await this._decidedByCore(run, "complete", this._completeMultipart(key, init.uploadId, completed));
+      if (!run.cancelled) this._clearErrorState();
       return downloadUrl;
     } catch (e: unknown) {
-      this._setRpcErrorState(e, completeWindow);
+      this._failRun(run, () => this._setRpcErrorState(e, completeWindow));
       throw e;
     }
   }
 
   /** Single-PUT path. Returns the ETag with quotes stripped. */
-  private async _putBlob(presigned: PresignedUpload, file: Blob): Promise<string> {
+  private async _putBlob(presigned: PresignedUpload, file: Blob, run: UploadRun): Promise<string> {
     const raw = await retryWithBackoff(
-      () => this._doPutOnce(presigned.method, presigned.url, presigned.headers ?? {}, file,
+      () => this._doPutOnce(run, presigned.method, presigned.url, presigned.headers ?? {}, file,
         (loaded, total) => this._reportProgress(loaded, total)),
       {
         maxRetries: this.putRetries,
         isRetriable: defaultPutRetryPolicy,
-        isAborted: () => this._aborted,
+        signal: run.stop.signal,
       },
     );
     return raw.replace(/^"|"$/g, "");
@@ -1306,15 +1560,17 @@ export class S3 extends HTMLElement {
     part: MultipartPartUrl,
     blob: Blob,
     totalSize: number,
+    run: UploadRun,
   ): Promise<string> {
-    // Mutable copy of the URL + expiry + headers for this part. Refreshed
-    // lazily when its remaining TTL drops below the margin, or on a 403 from
-    // S3 (which is the only signal we get that the signature expired
-    // mid-flight — AWS returns 403 AccessDenied, not 401, for expired
-    // presigns). Headers are kept in lockstep with url/expiresAt because
-    // some providers rotate signed headers (e.g. SSE-C key material) on
-    // each presign call; reusing stale headers against a fresh URL would
-    // fail signature validation even though the URL itself is valid.
+    // Mutable copy of the URL + expiry + headers for this part. Signed on
+    // first use when the server left it out, refreshed lazily when its
+    // remaining TTL drops below the margin, or on a 403 from S3 (which is the
+    // only signal we get that the signature expired mid-flight — AWS returns
+    // 403 AccessDenied, not 401, for expired presigns). Headers are kept in
+    // lockstep with url/expiresAt because some providers rotate signed headers
+    // (e.g. SSE-C key material) on each presign call; reusing stale headers
+    // against a fresh URL would fail signature validation even though the URL
+    // itself is valid.
     let url = part.url;
     let expiresAt = part.expiresAt;
     let headers = part.headers ?? {};
@@ -1323,42 +1579,47 @@ export class S3 extends HTMLElement {
     // real deny — stop retrying and surface the error to the caller.
     let refreshedOnce = false;
 
-    const refreshIfNearExpiry = async (): Promise<void> => {
-      const remaining = expiresAt - Date.now();
-      if (remaining > S3._PART_URL_REFRESH_MARGIN_MS) return;
+    const sign = async (): Promise<void> => {
       const refreshed = await this._signMultipartPart(key, uploadId, part.partNumber);
+      // The run may have been stopped while the signature was on its way. A
+      // PUT started now would escape the cancellation that has already swept
+      // the running XHRs.
+      if (run.stop.signal.aborted) throw uploadAborted();
       url = refreshed.url;
       expiresAt = refreshed.expiresAt;
       headers = refreshed.headers ?? {};
-      // Consume the "re-sign on 403" allowance here — we have already spent a
-      // re-presign RTT for this attempt, so if the fresh URL still 403s it is
-      // a genuine deny, not an expiry race. Without this flag, a near-expiry
-      // refresh immediately followed by a 403 would trigger a second,
-      // redundant presign RTT before surfacing the deny to the caller.
       refreshedOnce = true;
     };
 
+    const refreshIfNearExpiry = async (): Promise<void> => {
+      const remaining = expiresAt - Date.now();
+      if (remaining > S3._PART_URL_REFRESH_MARGIN_MS) return;
+      // Consumes the "re-sign on 403" allowance — we have already spent a
+      // re-presign RTT for this attempt, so if the fresh URL still 403s it is
+      // a genuine deny, not an expiry race. Without that, a near-expiry
+      // refresh immediately followed by a 403 would trigger a second,
+      // redundant presign RTT before surfacing the deny to the caller.
+      await sign();
+    };
+
+    const report = (loaded: number): void => {
+      run.loaded.set(part.partNumber, loaded);
+      let total = 0;
+      for (const v of run.loaded.values()) total += v;
+      this._reportProgress(total, totalSize);
+    };
+
     const attemptOnce = (): Promise<string> =>
-      this._doPutOnce("PUT", url, headers, blob, (loaded) => {
-        this._multipartLoaded.set(part.partNumber, loaded);
-        let total = 0;
-        for (const v of this._multipartLoaded.values()) total += v;
-        this._reportProgress(total, totalSize);
-      }, () => {
-        // On success, force the per-part tally to the full slice size in
-        // case the browser batched the final progress event with `load`.
-        this._multipartLoaded.set(part.partNumber, blob.size);
-        let total = 0;
-        for (const v of this._multipartLoaded.values()) total += v;
-        this._reportProgress(total, totalSize);
-      });
+      // On success, force the per-part tally to the full slice size in
+      // case the browser batched the final progress event with `load`.
+      this._doPutOnce(run, "PUT", url, headers, blob, report, () => report(blob.size));
 
     return await retryWithBackoff(
       async (attempt) => {
         // On retry, reset our tally for this part so progress does not double-count
         // bytes from the failed attempt. Fixes a UI glitch where the bar would
         // briefly show >100% during retry.
-        if (attempt > 0) this._multipartLoaded.set(part.partNumber, 0);
+        if (attempt > 0) run.loaded.set(part.partNumber, 0);
         refreshedOnce = false;
         await refreshIfNearExpiry();
         try {
@@ -1371,14 +1632,10 @@ export class S3 extends HTMLElement {
           // which correctly classifies it as terminal.
           if (
             e instanceof PutHttpError && e.status === 403
-            && !refreshedOnce && !this._aborted
+            && !refreshedOnce && !run.stop.signal.aborted
           ) {
-            refreshedOnce = true;
-            const refreshed = await this._signMultipartPart(key, uploadId, part.partNumber);
-            url = refreshed.url;
-            expiresAt = refreshed.expiresAt;
-            headers = refreshed.headers ?? {};
-            this._multipartLoaded.set(part.partNumber, 0);
+            await sign();
+            run.loaded.set(part.partNumber, 0);
             return await attemptOnce();
           }
           throw e;
@@ -1387,7 +1644,7 @@ export class S3 extends HTMLElement {
       {
         maxRetries: this.putRetries,
         isRetriable: defaultPutRetryPolicy,
-        isAborted: () => this._aborted,
+        signal: run.stop.signal,
       },
     );
   }
@@ -1396,10 +1653,11 @@ export class S3 extends HTMLElement {
    * Perform a single PUT attempt. Delegates to the extracted `doPutOnce`
    * helper (see `./xhrUploader.ts`) so the large XHR-plumbing block lives
    * outside the element class. The helper registers the XHR against the
-   * Shell's `_xhrs` Set so `_cancelXhrs()` still reaches every in-flight
+   * run's `xhrs` Set so `_stopDataPlane()` still reaches every in-flight
    * request.
    */
   private _doPutOnce(
+    run: UploadRun,
     method: string,
     url: string,
     headers: Record<string, string>,
@@ -1407,31 +1665,24 @@ export class S3 extends HTMLElement {
     onProgress?: (loaded: number, total: number) => void,
     onLoad?: () => void,
   ): Promise<string> {
-    return doPutOnce(method, url, headers, body, this._xhrs, onProgress, onLoad);
-  }
-
-  private _cancelXhrs(): void {
-    cancelXhrs(this._xhrs);
+    return doPutOnce(method, url, headers, body, run.xhrs, onProgress, onLoad, this.putStallTimeout);
   }
 
   /**
-   * Cancel any in-flight upload. Signals the worker pool via `_aborted`,
-   * cancels every running XHR, and tells the active Core (local or remote)
-   * to abort its own state machine.
+   * Cancel any in-flight upload. Stops its XHRs and retries, rejects its
+   * promise, and tells the active Core (local or remote) to abort its own
+   * state machine. The rejection does not wait for the server: a command that
+   * is still running there (a post-process hook) runs on, unobserved.
    *
-   * Note on `_currentUpload`: we intentionally do NOT null the slot here.
-   * The underlying promise still needs to resolve/reject through the normal
-   * error path so `.then(clear, clear)` can observe the outcome and perform
-   * the final bookkeeping. A re-entrant `upload()` returns the existing
-   * in-flight promise (it does not await-then-replace); the slot is cleared
-   * by the `.then(clear, clear)` cleanup chain once the aborted promise
-   * settles. Consumers who want a fresh run must await that settlement
-   * themselves before calling `upload()` again — see `upload()`'s JSDoc for
-   * the `abort(); await prior.catch(() => {}); await el.upload();` pattern.
+   * Note on `_currentUpload`: the slot is not nulled synchronously. The
+   * rejected promise goes through `.then(clear, clear)` like any other
+   * outcome, so a re-entrant `upload()` in the same tick still returns the
+   * aborted promise. Consumers who want a fresh run await that settlement
+   * first — see `upload()`'s JSDoc for the
+   * `abort(); await prior.catch(() => {}); await el.upload();` pattern.
    */
   abort(): void {
-    this._aborted = true;
-    this._cancelXhrs();
+    this._cancelRun();
     this._abortFireAndForget();
   }
 
@@ -1455,17 +1706,6 @@ export class S3 extends HTMLElement {
 
   connectedCallback(): void {
     this.style.display = "none";
-    // Reset the aborted flag on every connect: a prior disconnectedCallback
-    // sets `_aborted = true` to stop in-flight workers, and although
-    // `upload()` resets it again at the start of every run, leaving it
-    // sticky between disconnect and the next upload() attempt is brittle —
-    // any future code path that consults `_aborted` outside `upload()`'s
-    // own reset window (e.g. an attribute-driven side effect, a test
-    // harness, a follow-on refactor that reads it before upload starts)
-    // would observe a stale "aborted" state on a freshly reconnected
-    // element. Resetting here makes the post-connect state indistinguishable
-    // from a freshly constructed Shell.
-    this._aborted = false;
     if (_getInternalConfig().remote.enableRemote && !this._isRemote) {
       try {
         this._initRemote();
@@ -1515,7 +1755,7 @@ export class S3 extends HTMLElement {
     // disconnected*.
     if (this._isRemote && this._proxy) {
       const since = this._errorWindow();
-      this._proxy.setWithAck(name, value).catch((e: unknown) => this._setRpcErrorState(e, since));
+      this._proxy.setWithAck(name, value).catch((e: unknown) => this._setRpcErrorState(explainRefusedInput(name, e), since));
     } else if (this._core) {
       // `_SYNC_INPUTS` members are literal keys of the relevant S3Core props
       // (all `string` typed). The `switch` lets TS narrow the assignment by
@@ -1529,8 +1769,7 @@ export class S3 extends HTMLElement {
   }
 
   disconnectedCallback(): void {
-    this._aborted = true;
-    this._cancelXhrs();
+    this._cancelRun();
     if (this._isRemote) {
       // Fire-and-forget server abort before dropping the channel — after
       // `_disposeRemote()` the proxy is gone and the remote branch of the
@@ -1540,10 +1779,9 @@ export class S3 extends HTMLElement {
     } else if (this._core) {
       this._core.abort();
     }
-    // Drop the in-flight slot eagerly. The prior `_aborted = true` plus the
-    // XHR / RPC cancellation above will eventually let the original promise
-    // settle and our normal `.then(clear, clear)` chain would then null
-    // `_currentUpload` — but that resolution is asynchronous, so a quick
+    // Drop the in-flight slot eagerly. The cancellation above rejects the
+    // original promise and our normal `.then(clear, clear)` chain would then
+    // null `_currentUpload` — but that resolution is asynchronous, so a quick
     // disconnect → reconnect → upload() round-trip can land before it
     // completes and observe the still-settling promise as "in flight",
     // returning the aborted promise instead of starting a fresh run.
@@ -1553,5 +1791,6 @@ export class S3 extends HTMLElement {
     // upload's late settlement.
     this._uploadGeneration++;
     this._currentUpload = null;
+    this._run = null;
   }
 }
