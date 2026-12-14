@@ -55,75 +55,45 @@ try {
   process.exit(1);
 }
 
-// S3Core subclass that PINS bucket + prefix server-side.
-//
-// `bucket` / `prefix` / `contentType` are wcBindable *inputs*: a client can set
-// <s3-uploader bucket="…"> and it is mirrored to this Core via the remote
-// proxy. That is a privilege-escalation vector — a client could aim uploads at
-// any bucket the server's credentials can reach, or escape its own prefix into
-// another tenant's namespace. We override the setters to ignore the client
-// value and keep the server-resolved one. This is exactly the boundary the
-// README's "Security — your responsibilities" section calls out: bind the
-// prefix to the authenticated user, never trust the client. (Same pattern
-// ai-agent's ServerAiCore uses to pin provider / model.)
-//
-// NOTE: `contentType` is deliberately NOT pinned here. Unlike bucket/prefix
-// (security boundaries), contentType legitimately describes the file the
-// client picked, so the server should accept it. If you need to *restrict*
-// which types are allowed, that is a validation concern — wrap `IS3Provider`
-// and throw from presignUpload / initiateMultipart (see the README's
-// "Extension points" recipe and the "Constrain content-type" item under the
-// server README's "Production hardening" section), NOT a setter override.
-class ScopedS3Core extends S3Core {
-  constructor(p, scopedBucket, scopedPrefix) {
-    super(p);
-    this._scopedBucket = scopedBucket;
-    this._scopedPrefix = scopedPrefix;
-    super.bucket = scopedBucket;
-    super.prefix = scopedPrefix;
-  }
-  set bucket(_clientValue) {
-    super.bucket = this._scopedBucket;
-  }
-  get bucket() {
-    return super.bucket;
-  }
-  set prefix(_clientValue) {
-    super.prefix = this._scopedPrefix;
-  }
-  get prefix() {
-    return super.prefix;
-  }
-}
-
 const wss = new WebSocketServer({ port, path: "/s3-uploader" });
 
 let connSeq = 0;
 
 wss.on("connection", (ws) => {
   // In production, derive the per-user namespace from the AUTHENTICATED
-  // session (e.g. a user id from a verified token checked during the WS
-  // upgrade — see `wss.on("upgrade", …)`). Here we fabricate a per-connection
-  // prefix so every browser tab uploads into its own isolated folder.
+  // session (e.g. a user id from a verified token checked during the HTTP
+  // upgrade — see "Authenticate the WebSocket" in the package README). Here we
+  // fabricate a per-connection prefix so every browser tab uploads into its own
+  // isolated folder.
   const sessionId = `${Date.now().toString(36)}-${(connSeq++).toString(36)}`;
   const prefix = `${basePrefix}${sessionId}/`;
 
   // One S3Core per connection — it owns the in-flight upload state machine and
   // the active multipart uploadId, and must not be shared across sessions.
-  const core = new ScopedS3Core(provider, bucket, prefix);
+  const core = new S3Core(provider);
+
+  // Where this connection's files go. The browser cannot change either value:
+  // `S3Core` does not accept `bucket` / `prefix` from the connection unless the
+  // server opens them with `S3Core.withClientAccess()`.
+  //
+  // `contentType` IS accepted — it describes the file the client picked. To
+  // *restrict* the types, wrap `IS3Provider` and throw from presignUpload /
+  // initiateMultipart (the README's "Extension points" recipe).
+  core.bucket = bucket;
+  core.prefix = prefix;
 
   // Server-side post-process hook: runs AFTER the browser confirms the upload.
   // This is where a real app inserts a DB row, kicks off a virus scan,
   // generates a thumbnail, etc. Throwing here rejects the upload (`completed`
   // stays false, `error` is populated) — see the README's "Post-process
   // failure semantics". Here we just log.
-  // The hook receives a `PostProcessContext`: { bucket, key, etag?, size?,
-  // contentType? }. `bucket` is the destination the bytes actually landed in
-  // (the server-pinned value, not anything the client supplied) — logged here
-  // so the full ctx shape is visible; a real app would key its DB row on it.
-  core.registerPostProcess(({ bucket, key, etag, size, contentType }) => {
+  // The hook receives a `PostProcessContext`: { bucket, key, objectKey, etag?,
+  // size?, contentType? }. `bucket` + `objectKey` name the stored object — key
+  // your DB row on them, not on `key`, which lacks the prefix. `size` and
+  // `contentType` are what the browser reported (see `verifyObject`).
+  core.registerPostProcess(({ bucket, objectKey, etag, size, contentType }) => {
     console.log(
-      `[s3-uploader] upload complete: bucket=${bucket} key=${key} etag=${etag} ` +
+      `[s3-uploader] upload complete: bucket=${bucket} key=${objectKey} etag=${etag} ` +
         `size=${size ?? "?"} type=${contentType ?? "?"}`,
     );
   });

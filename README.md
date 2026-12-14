@@ -6,7 +6,7 @@ It is not a visual UI widget.
 It is an **I/O node** that connects an upload pipeline to reactive state — with first-class progress, multipart, retry, and post-process hooks.
 
 - **input / command surface**: `file`, `trigger`, `bucket`, `prefix`, `key`, `content-type`
-- **output state surface**: `url`, `etag`, `progress`, `loading`, `uploading`, `completed`, `metadata`, `error`
+- **output state surface**: `url`, `key`, `objectKey`, `etag`, `progress`, `loading`, `uploading`, `completed`, `metadata`, `error`
 
 `@csbc-dev/s3-uploader` follows the CSBC (Core/Shell Bindable Component) architecture:
 
@@ -62,7 +62,7 @@ elements (`HTMLElement`-based) and is not safe to load from Node.
 
 ```ts
 import { WebSocketServer } from "ws";
-import { RemoteShellProxy } from "@wc-bindable/remote";
+import { RemoteShellProxy, WebSocketServerTransport } from "@wc-bindable/remote";
 import { S3Core, AwsS3Provider } from "@csbc-dev/s3-uploader/server";
 
 const provider = new AwsS3Provider(); // reads AWS_* env vars
@@ -70,12 +70,16 @@ const provider = new AwsS3Provider(); // reads AWS_* env vars
 const wss = new WebSocketServer({ port: 8080 });
 wss.on("connection", (ws) => {
   const core = new S3Core(provider);
+  // Set here, out of the browser's reach: the client can neither read another
+  // prefix nor write to it. See "Security" for who user 123 should be.
   core.bucket = "my-uploads";
   core.prefix = "user/123/";
 
   // Server-side post-process hook (DB / scan / thumbnail / ...).
-  core.registerPostProcess(async ({ key, etag, size }) => {
-    await db.insertAsset({ key, etag, size });
+  // `objectKey` is where the object is stored, prefix included; `key` alone
+  // ("photo.jpg") is the same for every user.
+  core.registerPostProcess(async ({ objectKey, etag, size }) => {
+    await db.upsertAsset({ objectKey, etag, size });
   });
 
   // Log failures with the original exception (class, stack, cause, extra
@@ -85,8 +89,7 @@ wss.on("connection", (ws) => {
     if (core.originalError) logger.error(core.originalError);
   });
 
-  // Adapter elided — see the ws ⇆ ServerTransport sample in examples/s3-remote/.
-  new RemoteShellProxy(core, makeTransport(ws));
+  new RemoteShellProxy(core, new WebSocketServerTransport(ws));
 
   // REQUIRED: clean up when the WS drops mid-upload. Without this, an
   // interrupted multipart leaves orphan parts in S3 (and you keep paying
@@ -97,7 +100,10 @@ wss.on("connection", (ws) => {
 });
 ```
 
-Required environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`.
+Required environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`
+— the constructor throws when one is missing. `AWS_SESSION_TOKEN` is read too.
+Credentials are read **once**, when the provider is created: if yours expire,
+create a new `AwsS3Provider` when they rotate.
 
 > **Always wire `ws.on("close", () => core.abort())`.** It is the load-bearing
 > piece that keeps S3 from accumulating orphan multipart uploads when a
@@ -108,6 +114,15 @@ Required environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`
 ### 2. Browser
 
 ```html
+<!-- Only for pages served as plain files. A bundler or a dev server such as
+     Vite resolves these names itself: leave the map out there. -->
+<script type="importmap">
+{ "imports": {
+  "@wc-bindable/core": "/node_modules/@wc-bindable/core/dist/index.js",
+  "@wc-bindable/remote": "/node_modules/@wc-bindable/remote/dist/index.js"
+} }
+</script>
+
 <script>globalThis.S3_REMOTE_CORE_URL = "ws://localhost:8080";</script>
 <script type="module" src="/node_modules/@csbc-dev/s3-uploader/src/auto/remoteEnv.min.js"></script>
 
@@ -153,31 +168,81 @@ authentication, per-user scoping, and input validation are your job, not the
 library's. At minimum wire the following before exposing this to real users:
 
 - **Authenticate the WebSocket.** `new WebSocketServer({ port: 8080 })` accepts
-  anyone who can reach the port. Use `wss.on("upgrade", …)` (or your framework's
-  WS adapter) to verify a session cookie / bearer token during the HTTP upgrade
-  and reject connections with no identity.
+  anyone who can reach the port. Verify a session cookie / bearer token during
+  the HTTP upgrade, on the HTTP **server** — a `WebSocketServer` has no
+  `"upgrade"` event, so a handler registered on it never runs and every
+  connection is let in:
+
+  ```ts
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on("upgrade", async (req, socket, head) => {
+    const user = await authenticate(req).catch(() => null); // yours
+    if (!user) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req, user));
+  });
+  ```
+
 - **Bind `core.prefix` to the authenticated user.** `core.prefix = "user/123/"`
   in the example is hard-coded for brevity. In production resolve the user id
-  from the authenticated session and set the prefix per-connection, so user A
-  cannot upload into user B's namespace.
-- **Validate `key` before signing.** The default provider's `_resolveKey`
-  strips a leading `/` but does not reject `..` segments. S3 stores `..` as a
-  literal key part (it has no directory semantics), but downstream tools that
-  normalize paths — or your own prefix-scoped `ListObjects` — can be tricked
-  by a key like `../other-user/file.bin`. Reject `..`, control characters,
-  absolute paths, and overly long keys in a `registerPostProcess` pre-check
-  **or by wrapping `IS3Provider`** (see "Extension points" below).
-- **Constrain `content-type`.** The browser picks the Content-Type freely.
-  If you serve the presigned GET URL into a `<a>` / `<iframe>`, a user-supplied
-  `text/html` upload becomes stored XSS. Mitigations, in order of preference:
-  (1) allowlist Content-Types inside your `registerPostProcess` hook and
-  `deleteObject` on rejection, (2) set a fixed `Content-Disposition: attachment`
-  via `ResponseContentDisposition` on the download presign, or (3) serve
-  uploads from a separate, cookie-less origin.
-- **Enforce a max file size.** This component has no built-in cap. Enforce
-  one server-side by inspecting the `size` argument to `requestUpload` /
-  `requestMultipartUpload` — the cleanest place is a wrapper around
-  `IS3Provider` that throws before any presigned URL is issued.
+  from the authenticated session and set the prefix per-connection. The browser
+  cannot change it: `bucket` and `prefix` are refused when they come over the
+  connection, and so are `requestDownload` and `deleteObject`, which act on any
+  key the caller names. [Opening them](#what-the-browser-may-reach) gives that
+  control to whoever holds the connection.
+- **Decide what happens when the key is taken.** The key defaults to the file
+  name, and S3 replaces an existing object without asking: two uploads of
+  `image.jpg` under one prefix leave one object. Give each upload a key of its
+  own (``el.key = `${crypto.randomUUID()}/${file.name}` ``), or create the
+  provider with `preventOverwrite: true` so the second one fails with 412.
+- **Validate `key` before signing.** The signer refuses keys with a `.` or `..`
+  path segment (no URL can carry them) and strips leading slashes. Control
+  characters and overlong keys (S3 allows 1 024 bytes, prefix included) are up
+  to you: wrap `IS3Provider` (see "Extension points" below). A
+  `registerPostProcess` hook is too late, the object is stored by then.
+- **Constrain `content-type`.** If you serve the presigned GET URL into a
+  `<a>` / `<iframe>`, a user-supplied `text/html` upload becomes stored XSS.
+  (1) Allowlist the type in a provider wrapper, as in the recipe below. The
+  declared type is part of the signature, so the browser cannot store another
+  one — but it is still only a label; nothing looks at the bytes. A type-less
+  upload has nothing to sign: reject it if you rely on the allowlist.
+  (2) Create the provider with `downloadContentDisposition: "attachment"`, so
+  the file is downloaded instead of rendered whatever its type.
+  (3) Serve uploads from a separate, cookie-less origin.
+- **Enforce a max file size.** This component has no built-in cap. The size the
+  browser declared reaches `presignUpload` / `initiateMultipart` as `opts.size`:
+  throw there when it is too large. A presigned URL does not limit how much is
+  sent, so a client can still declare 1 byte and PUT 5 GB;
+  [`verifyObject`](#what-hooks-are-told) rejects that upload afterwards.
+- **Do not trust a scan of an object that can still change.** A presigned PUT
+  URL works until it expires (15 minutes by default), also after the upload has
+  completed and passed your virus scan. Either create the provider with
+  `preventOverwrite: true`, which makes the URL useless once the object exists,
+  or scan under a staging prefix and copy what passed to its final key — the
+  browser never gets a URL for that one.
+
+### What the browser may reach
+
+A Core opens to its connection what `<s3-uploader>` needs to run an upload, and
+the `contentType` input. The rest is for server code only, unless you open it by
+name:
+
+```ts
+const AlbumCore = S3Core.withClientAccess({
+  inputs: ["prefix"],             // "bucket" | "prefix"
+  commands: ["requestDownload"],  // "requestDownload" | "deleteObject"
+});
+const core = new AlbumCore(provider);
+```
+
+With `prefix` open, the value the server set is only a default: the client can
+replace it with any other, and a removed attribute replaces it with none. An
+element with a `bucket` / `prefix` attribute whose server does not open it
+dispatches one `s3-uploader:error` (`code`
+`WC_BINDABLE_UNDECLARED_INPUT`), and uploads go where the server says.
 
 ### Extension points
 
@@ -186,7 +251,7 @@ today without forking:
 
 | What you want to reject / enforce | Where to hook |
 |---|---|
-| Bucket / prefix / key / size / content-type before any URL is minted | Wrap `IS3Provider` and throw from `presignUpload` / `initiateMultipart`. The Core publishes the throw on its `error` property (the browser receives one `s3-uploader:error` with `{ name, message }` — see [Error types](#error-types)) and leaves no S3 state behind. |
+| Key / declared size / content-type before any URL is minted | Wrap `IS3Provider` and throw from `presignUpload` / `initiateMultipart` (`opts.size`, `opts.contentType`). The Core publishes the throw on its `error` property (the browser receives one `s3-uploader:error` with `{ name, message }` — see [Error types](#error-types)) and leaves no S3 state behind. |
 | Post-upload checks (virus scan, DB insert, allowlist) | `core.registerPostProcess(ctx => …)`. Throwing here rejects the upload — see "Post-process failure semantics" below. |
 
 A dedicated `registerValidate` hook running **before** presign (so it can reject
@@ -225,13 +290,15 @@ class ContentTypeAllowlist implements IS3Provider {
     this._check(opts);
     return this.inner.initiateMultipart(key, opts);
   }
-  // pass-through for the rest (presignDownload, presignPart, completeMultipart,
-  // abortMultipart, deleteObject) — they cannot leak unauthorized bytes.
+  // Pass-through for the rest. They act on an upload that got past _check, or
+  // are called by your own server code.
   presignDownload(k: string, o: S3RequestOptions) { return this.inner.presignDownload(k, o); }
   presignPart(k: string, u: string, n: number, o: S3RequestOptions) { return this.inner.presignPart(k, u, n, o); }
   completeMultipart(k: string, u: string, p: any, o: S3RequestOptions) { return this.inner.completeMultipart(k, u, p, o); }
   abortMultipart(k: string, u: string, o: S3RequestOptions) { return this.inner.abortMultipart(k, u, o); }
   deleteObject(k: string, o: S3RequestOptions) { return this.inner.deleteObject(k, o); }
+  // Only needed with `verifyObject`.
+  headObject(k: string, o: S3RequestOptions) { return this.inner.headObject!(k, o); }
 }
 
 const core = new S3Core(new ContentTypeAllowlist(new AwsS3Provider()));
@@ -241,8 +308,9 @@ The throw surfaces as one `s3-uploader:error` on the Shell — detail
 `{ name: "Error", message: "[upload] content-type not allowed: …" }`, a plain
 object rather than the `Error` you threw (see
 [how errors cross the wire](#how-errors-cross-the-remote-boundary)) — no
-presigned URL is minted, and S3 sees nothing. Use the same shape for
-max-size / key-shape / per-tenant checks.
+presigned URL is minted, and S3 sees nothing. A client that declares an allowed
+type and sends another is stopped by S3: the type is signed. Use the same shape
+for max-size (`opts.size`) / key-shape / per-tenant checks.
 
 > Note that `opts.contentType` is `undefined` whenever the element has no
 > `content-type` attribute and the picked `File` has an empty `type` (the
@@ -288,7 +356,8 @@ loudly: the RPC rejects with the code above and the Shell dispatches it as
 `s3-uploader:error`.
 
 Keep `@wc-bindable/remote` on the same range as this package on both ends
-(`^0.14` for this release). Your server constructs `RemoteShellProxy` from
+(`^0.14` for this release), and this package on the same version on both ends.
+Your server constructs `RemoteShellProxy` from
 **its own** dependency, so a server on 0.10 or later applies these rules
 even to an `@csbc-dev/s3-uploader` that predates them (0.1.x) — the
 combination that silently loses Core-side errors and `metadata`.
@@ -299,22 +368,26 @@ combination that silently loses Core-side errors and `metadata`.
 
 | attribute | type | default | meaning |
 |---|---|---|---|
-| `bucket` | string | (server) | S3 bucket name (server may pre-seed it) |
-| `prefix` | string | "" | key prefix prepended on the server |
-| `key` | string | filename | explicit object key (else derived from `file.name`) |
+| `bucket` | string | (server) | S3 bucket name. Refused unless the server [opens it](#what-the-browser-may-reach) |
+| `prefix` | string | (server) | joined in front of the key with one `/`. Refused unless the server [opens it](#what-the-browser-may-reach) |
+| `key` | string | filename | explicit object key (else derived from `file.name`, or `upload-<timestamp>` for a nameless `Blob`). An existing object under the same key is replaced |
 | `content-type` | string | `file.type` | MIME override |
 | `multipart-threshold` | bytes | `8388608` (8 MiB) | files larger than this go through multipart |
 | `multipart-concurrency` | int | `4` | parallel part PUTs |
 | `put-retries` | int | `3` | per-PUT retries on top of the initial attempt (0 disables) |
+| `put-stall-timeout` | ms | `0` (off) | give up a PUT that shows no progress for this long, and retry it. Without it an upload whose connection goes silent waits until `abort()` |
+
+A value that is not a number in range — `multipart-threshold="8MB"`, say — is
+ignored in favour of the default.
 
 ### `<s3-uploader>` JS-only properties and methods
 
 | property / method | meaning |
 |---|---|
 | `file` | the `Blob`/`File` to upload. Setting `file` is **passive** — it stores the value and does nothing else. The pending upload is not aborted, restarted, or re-keyed. The new value is consumed by the next `upload()` call (or `trigger=true`). To replace an in-flight upload's payload, follow the full await-then-restart pattern documented on `upload()` below (call `abort()`, await the prior promise's settlement, then set `file` and re-trigger). |
-| `upload()` | explicit start. Returns the final download URL. Re-entry is a no-op: a call while another upload is in flight returns the existing in-flight promise (same outcome, no second run). To cancel and restart with new inputs, call `abort()`, await the prior promise's settlement, then call `upload()` again. Example:<br/>`const p = el.upload(); el.abort(); await p.catch(() => {}); await el.upload();` |
-| `trigger` | attribute-/binding-driven convenience: setting it to `true` calls `upload()` and resets to `false` on completion. Prefer `upload()` from imperative code — `trigger` exists so reactive frameworks can drive the component as a property. **Edge-driven command semantics:** setting `trigger=true` while an upload is already in flight is silently ignored — no state change, no `s3-uploader:trigger-changed` event, no second upload. Only the rising edge from `false` to `true` (when no upload is in flight) starts a run. To cancel and re-run, see `upload()` above for the full await-then-restart pattern — `abort(); trigger = true` without awaiting the prior promise's settlement is a silent no-op. |
-| `abort()` | cancel the current upload. Also triggers server-side multipart cleanup when applicable. Note: the `_currentUpload` slot clears only once the aborted promise settles — see `upload()` above for the cancel-and-restart pattern. Calling `upload()` or setting `trigger=true` immediately after `abort()` (without awaiting the prior promise) will observe the still-settling aborted run and be treated as re-entry (returning that promise / silent no-op). |
+| `upload()` | explicit start. Returns the final download URL. Re-entry is a no-op: a call while another upload is in flight returns the existing in-flight promise (same outcome, no second run). A call from a `completed` or `error` listener is not re-entry: that upload is over, and the call starts the next one with a promise of its own. If the connection was lost since the last upload, a new one is opened. To cancel and restart with new inputs, call `abort()`, await the prior promise's settlement, then call `upload()` again. Example:<br/>`const p = el.upload(); el.abort(); await p.catch(() => {}); await el.upload();` |
+| `trigger` | attribute-/binding-driven convenience: setting it to `true` calls `upload()` and resets to `false` on completion. Prefer `upload()` from imperative code — `trigger` exists so reactive frameworks can drive the component as a property. **Edge-driven command semantics:** setting `trigger=true` while an upload is already in flight is silently ignored — no state change, no `s3-uploader:trigger-changed` event, no second upload. Only the rising edge from `false` to `true` (when no upload is in flight) starts a run. Setting it in a `completed` or `error` listener starts the next upload, so a queue can be written as "on `completed`, take the next file"; `trigger-changed` reports `false` and then `true` again. (An `error` listener that always retries never stops — count.) To cancel and re-run, see `upload()` above for the full await-then-restart pattern — `abort(); trigger = true` without awaiting the prior promise's settlement is a silent no-op. |
+| `abort()` | cancel the current upload. Its promise rejects at once with `upload aborted.`, and one `s3-uploader:error` is dispatched. Also triggers server-side multipart cleanup when applicable. What the server has already begun is not undone: a file S3 has received in full stays there, and [post-process hooks run to the end](#when-the-upload-is-cancelled-while-hooks-run). Called after an upload completed, it clears the results (`url`, `etag`, `completed`, …). Removing or moving the element does the same as `abort()`. Note: the `_currentUpload` slot clears only once the aborted promise settles — see `upload()` above for the cancel-and-restart pattern. Calling `upload()` or setting `trigger=true` immediately after `abort()` (without awaiting the prior promise) will observe the still-settling aborted run and be treated as re-entry (returning that promise / silent no-op). |
 
 `key` is a dual-role property: set/attribute it before upload to force the object key,
 then read it as state to get the resolved key emitted by the Core (`s3-uploader:key-changed`).
@@ -331,14 +404,18 @@ then read it as state to get the resolved key emitted by the Core (`s3-uploader:
 | property | event | description |
 |---|---|---|
 | `url` | `s3-uploader:url-changed` | presigned GET URL after completion |
-| `key` | `s3-uploader:key-changed` | resolved object key |
+| `key` | `s3-uploader:key-changed` | the key of the current upload, **without** the prefix — the form Core commands take |
+| `objectKey` | `s3-uploader:objectKey-changed` | where the object is stored: prefix and key |
 | `etag` | `s3-uploader:etag-changed` | server-issued ETag (quotes stripped) |
-| `progress` | `s3-uploader:progress-changed` | `{ loaded, total, phase }` (rAF-batched) |
-| `loading` | `s3-uploader:loading-changed` | true during signing/uploading |
-| `uploading` | `s3-uploader:uploading-changed` | true during the actual PUT(s) |
+| `progress` | `s3-uploader:progress-changed` | `{ loaded, total, phase }` (coalesced on the server). `phase`: `idle` → `signing` → `uploading` → `completing` (S3 merges the parts, hooks run) → `done`. `loaded` goes back when a PUT is retried |
+| `loading` | `s3-uploader:loading-changed` | true from the start of an upload until it is settled, post-process hooks included |
+| `uploading` | `s3-uploader:uploading-changed` | the same without the signing at the start |
 | `completed` | `s3-uploader:completed-changed` | true after post-process succeeds |
 | `metadata` | `s3-uploader:metadata-changed` | `{ size?, contentType? }` — a member is omitted (not `undefined`) when unknown, e.g. `contentType` for a `File` with no `type` and no `content-type` attribute |
-| `error` | `s3-uploader:error` | `null` between uploads, error object on failure |
+| `error` | `s3-uploader:error` | error object on failure, until the next upload starts |
+
+`url`, `etag` and `completed` of the previous upload are cleared when the next
+one starts.
 
 ### `<s3-callback>`
 
@@ -355,6 +432,13 @@ then read it as state to get the resolved key emitted by the Core (`s3-uploader:
 | `on` | event short name (`completed`, `progress`, `error`, `url`, `key`, `etag`, `loading`, `uploading`, `metadata`) or full event name with `:` |
 | `for` | optional CSS selector for the host. Defaults to the nearest `<s3-uploader>` ancestor |
 | `src` | optional external module URL instead of inline `<script>` |
+
+The host is looked up once, when the callback is connected or `for` changes: it
+has to be in the document by then. Events that arrive before the module has
+loaded are not replayed. When the module does not load, has no default function,
+or the function throws, the element dispatches `s3-callback:error` (bubbling,
+`detail` is the error) and logs it to the console; `preventDefault()` keeps it
+out of the console. The upload goes on either way.
 
 > **CSP note.** The inline `<script type="module">` body is not evaluated by
 > the page's normal module loader — `<s3-callback>` wraps it in a Blob
@@ -414,7 +498,7 @@ banner, and error surface in every example below are reactive views of the
 `onMounted` orchestration of XHRs.
 
 For strict-CSP environments where `<s3-callback>` is not viable
-(see [the CSP note](#-s3-callback-)), the framework adapters are also
+(see [the CSP note](#s3-callback)), the framework adapters are also
 the recommended substitute.
 
 ### React
@@ -571,6 +655,11 @@ is fully reactive through the adapter.
 
 - Default part size: 8 MiB.
 - Auto-scaled upward to fit S3's 10 000-part hard cap: `partSize = max(5 MiB, requested, ceil(size / 9999))`.
+- The server signs the first 100 parts when the upload starts and the others one
+  by one as their turn comes, so the size of the opening message does not depend
+  on the size of the file.
+- The Core merges only a complete set: `completeMultipart` with a part missing
+  is rejected instead of producing a shorter object.
 - Files ≤ `multipart-threshold` use a single PUT and skip the multipart machinery entirely.
 
 ## Multipart URL lifetime
@@ -597,6 +686,17 @@ Any `headers` your `presignPart` returns (SSE-C, custom auth, etc.) are
 forwarded to the Shell on both the initial signing and every re-sign and
 echoed on the part PUT — the multipart path is symmetrical with the single
 PUT path.
+
+### Server-side requests to S3
+
+Starting, completing and aborting a multipart upload are requests your server
+makes. `AwsS3Provider` gives up on them after `controlPlaneTimeoutMs` (default
+30 s) — except the completion, which has `completeMultipartTimeoutMs` (default
+10 min), because S3 assembles the object while the request is open and that
+[can take minutes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html).
+A completion S3 answers with a 5xx, 429 or `SlowDown` / `InternalError` is
+retried three times. When it fails for good the parts are discarded, and the
+file has to be uploaded again; after a timeout the object may exist even so.
 
 ### Single-PUT URL lifetime
 
@@ -635,7 +735,11 @@ welcome.
 | HTTP 5xx | yes |
 | HTTP 408 / 429 | yes |
 | other 4xx | no (won't fix itself) |
+| no progress for `put-stall-timeout` | yes |
 | user `abort()` | no (loop bails immediately) |
+
+Once one part of a multipart upload has failed for good, the others are
+cancelled and the failure is reported. `Retry-After` is not read.
 
 Backoff: 250 ms → 500 ms → 1000 ms → 2000 ms (capped at 4000 ms).
 
@@ -653,8 +757,10 @@ Treat it as a one-shot link, not a durable identifier.
   widen beyond that.
 
 **Do not persist `url` to a database or let users bookmark it.** Store the
-stable `key` instead and call `core.requestDownload(key)` (or expose your own
-endpoint that does) to mint a fresh presigned URL on demand.
+stable `objectKey` instead and mint a fresh presigned URL on demand from an
+endpoint of yours: `provider.presignDownload(objectKey, { bucket })`. (`key` is
+relative to the prefix: `core.requestDownload(key)` finds the object only on a
+Core with the same `bucket` and `prefix`.)
 
 ## Post-process failure semantics
 
@@ -669,12 +775,48 @@ When a `registerPostProcess` hook throws, the contract is:
 | `url` | **not** published (no presigned GET minted) |
 | the `complete` / `completeMultipart` RPC | rejects with the same error |
 
+The upload is over then: `complete()` cannot be called again for it. To recover,
+upload again, or let a server-side job pick up the retained object. A hook that
+passed before the failing one is not rolled back — and neither are the hooks
+when signing the download URL fails after all of them have passed.
+
 Hooks run **sequentially** — the first **fatal** hook to throw aborts the
 rest. The Core deliberately does **not** auto-delete the S3 object on hook
 failure, because that decision depends on your invariants (DB insert rolled
 back? virus scan quarantined? audit trail needed?). If you want rollback,
 call `core.deleteObject(key)` from an outer try/catch around the hook you
 register.
+
+### What hooks are told
+
+```ts
+{ bucket, key, objectKey, etag?, size?, contentType? }
+```
+
+`size`, `contentType` and the `etag` of a single PUT are what the **browser**
+reported. Nothing has looked at S3: a client that sends the messages without the
+upload gets a hook call for an object that does not exist. Where that matters,
+let the Core check first:
+
+```ts
+const core = new S3Core(provider, undefined, { verifyObject: true });
+```
+
+It then reads the stored object (one HEAD request, `s3:GetObject`), rejects the
+upload if it is missing or its size is not the declared one, and hands the hooks
+the real values. Like after any other post-process failure, the object is
+retained. A custom provider needs `headObject()` for this.
+
+### When the upload is cancelled while hooks run
+
+Once the browser has reported the last byte, the object is in the bucket, and
+the hooks run to the end — also when the user calls `abort()` or the connection
+drops in the meantime. The browser sees a cancelled or failed upload, your
+database has the asset, and the user will probably try again. **Write hooks so
+that running them twice for the same `objectKey` is harmless** (an upsert, not
+an insert).
+
+There is no time limit on a hook. The user can `abort()` the wait, not the hook.
 
 ### Fatal vs non-fatal hooks
 
@@ -710,7 +852,8 @@ database. The supported patterns are:
 ## ETag and integrity
 
 - **Single PUT** — the ETag is the MD5 of the object content. Safe to use as
-  an integrity check.
+  an integrity check if you read it from S3 (`verifyObject`); the browser
+  reports it otherwise.
 - **Multipart** — S3's multipart ETag is **not** an MD5 of the content; it is
   an MD5 of the concatenated part MD5s plus `-<partCount>`. Do not compare it
   against a client-side file hash.
@@ -783,8 +926,10 @@ see below). **They are not members of `S3OwnedError`** and are
 deliberately not wrapped:
 
 - `AwsS3Provider` already produces messages that discriminate the SDK error
-  code; wrapping each into a class here would couple the package to AWS's
-  evolving error vocabulary.
+  code (`initiateMultipart failed (403): AccessDenied Access Denied`); wrapping
+  each into a class here would couple the package to AWS's evolving error
+  vocabulary. S3's full response stays on the server, as `responseBody` on
+  `core.originalError`.
 - The WebSocket transport and browser XHR layer have their own established
   error shapes that downstream tooling already handles.
 - A single "wraps everything" parent class would force consumers to
@@ -811,10 +956,15 @@ object or a string is turned into an `Error` with the same `name` /
 | the WebSocket failing to connect or dropping | `Error("[@csbc-dev/s3-uploader] WebSocket connection failed: <url>")` / `… connection lost: <url>`, dispatched by the Shell — once, however much was in flight | what the in-flight operation failed with as a consequence: `WC_BINDABLE_DISPOSED` for a pending Core command, `upload aborted.` for a cancelled PUT. These are **not** dispatched again. |
 
 Every failure produces exactly one `s3-uploader:error` — also under
-`trigger = true`, which swallows the `upload()` rejection. The Shell
+`trigger = true`, which swallows the `upload()` rejection. A cancelled upload counts as one. The Shell
 dispatches a failure itself unless it has already been delivered: by the
 Core's `error` mirror while that command was in flight, or by the
 WebSocket-failure event for the drop that caused it.
+
+After a lost connection the element stays disconnected until it has something to
+do: the next `upload()` (or `trigger = true`) opens a new one. An idle
+connection is not kept alive, so a proxy that cuts it after a minute causes one
+`connection lost` event and no harm to the next upload.
 
 A call made before the connection's handshake has completed — the
 `bucket` / `prefix` / `content-type` sync when the element connects, or an
@@ -881,7 +1031,7 @@ carries the same instance.
 This component is **not resumable**. When the WebSocket drops mid-multipart,
 `ws.on("close", () => core.abort())` tells S3 to abort the multipart upload —
 which frees storage but means there is no partial state to resume from.
-A subsequent upload re-uploads every byte.
+A subsequent upload opens a new connection and re-uploads every byte.
 
 For workloads with single-file uploads in the low-GB range this is usually
 acceptable. For workloads that routinely ship tens of GB over flaky links
@@ -942,13 +1092,13 @@ that the **server cost is decoupled from upload size**:
 - Per upload, the server holds: one WebSocket slot, one `S3Core` instance,
   and any per-hook state (DB connections, scan queue tickets).
 - It does **not** hold the bytes. The browser PUTs directly to S3; the
-  server only signs URLs, receives rAF-batched progress updates, runs the
-  post-process hook, and presigns the final GET.
+  server only signs URLs, receives progress reports, runs the post-process
+  hook, and presigns the final GET.
 
 In big-O terms the server-side work is `O(connections × signing_rate)`,
-not `O(bytes_uploaded)`. A 100 GB upload and a 1 KB upload cost the server
-roughly the same — both are a handful of small RPCs spread over the
-upload's wall-clock time. The bandwidth and storage cost lives entirely
+not `O(bytes_uploaded)`. A 100 GB upload costs the server a signature per part
+(at most 10 000) and the progress reports, spread over the upload's wall-clock
+time; a 1 KB upload costs a handful of small RPCs. The bandwidth and storage cost lives entirely
 on AWS's side of the wire.
 
 This makes the package a good fit for workloads that would otherwise force
@@ -981,9 +1131,9 @@ A 2xx PUT whose response has no visible `ETag` is treated as a hard failure
 (missing `ExposeHeaders` on CORS, or an S3-compatible server that does not
 emit ETag) are both configuration issues that retrying cannot fix. This
 applies uniformly to both the single PUT path (failing before `complete()`)
-and the per-part PUT path (failing before `completeMultipart()`), so the
-completion call and the `registerPostProcess` hook never see an empty etag
-— silent data corruption is no longer possible.
+and the per-part PUT path (failing before `completeMultipart()`), so
+`<s3-uploader>` never completes an upload without an etag. A single PUT that
+fails this way has stored its object all the same.
 
 ## S3-compatible stores
 
@@ -995,6 +1145,10 @@ new AwsS3Provider({
   forcePathStyle: true,  // required for MinIO; optional for R2
 });
 ```
+
+Bucket names may contain letters, digits, `.`, `_` and `-`; anything else is
+refused before signing, because the name becomes part of the URL — in
+virtual-hosted style, of its host.
 
 **Endpoint path prefix.** Reverse-proxy deployments can mount the store under
 a non-root path — the provider preserves any pathname on `endpoint` and
@@ -1040,12 +1194,37 @@ split is rarely what callers want.
 |---|---|---|
 | `@csbc-dev/s3-uploader` | browser | `bootstrapS3`, `WcsS3`, `WcsS3Callback`, `S3Core`, `AwsS3Provider`, retry helpers, types |
 | `@csbc-dev/s3-uploader/server` | Node | `S3Core`, `AwsS3Provider`, `presignS3Url`, retry helpers, types — **no `HTMLElement`-based code** |
-| `@csbc-dev/s3-uploader/auto` | browser (side-effect) | calls `bootstrapS3()` so `<s3-uploader>` and `<s3-callback>` are registered on import |
+| `@csbc-dev/s3-uploader/auto` | browser (side-effect) | calls `bootstrapS3()` so `<s3-uploader>` and `<s3-callback>` are registered on import. Does not enable the connection to a server: call `setConfig({ remote: { enableRemote: true, remoteCoreUrl } })` before an element is connected, or `upload()` fails with `no core attached` |
 | `@csbc-dev/s3-uploader/auto/remoteEnv` | browser (side-effect) | calls `bootstrapS3({ remote: { enableRemote: true, remoteSettingType: "env" } })` — reads the WS URL from `globalThis.S3_REMOTE_CORE_URL` or `process.env.S3_REMOTE_CORE_URL` |
 
 The default barrel is browser-targeted on purpose. Importing it from Node
 fails at module evaluation (`HTMLElement is not defined`); use `/server`
 for any code that runs outside a browser.
+
+## Upgrading from 0.3
+
+Upgrade the server and the browser together.
+
+- **The browser can no longer set `bucket` / `prefix`, nor call
+  `requestDownload` / `deleteObject`.** Set the first two on the Core. If your
+  pages rely on them, see [What the browser may reach](#what-the-browser-may-reach).
+  A subclass that overrides the setters to ignore the client keeps working and
+  is no longer needed.
+- **The declared `Content-Type` is signed.** A custom client has to send the
+  `headers` it is given, unchanged.
+- **`requestMultipartUpload` returns at most 100 signed parts**, and
+  `partCount`. An `<s3-uploader>` of 0.3 against this server fails for larger
+  files with `expected N parts`.
+- **`abort()` rejects `upload()` at once**, also while hooks run. That case used
+  to resolve with `""`; on the Core, `complete()` / `completeMultipart()` and an
+  overtaken `requestUpload()` reject with `… superseded` too.
+- **`trigger = true` / `upload()` in a `completed` or `error` listener starts an
+  upload.** It used to be ignored.
+- **`upload()` reconnects after a lost connection** instead of failing with
+  `no core attached`.
+- Keys with a `.` or `..` segment and bucket names with other characters than
+  letters, digits, `.`, `_`, `-` are refused before signing.
+- S3's response body is no longer part of error messages.
 
 ## End-to-end examples
 

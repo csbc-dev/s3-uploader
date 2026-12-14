@@ -37,10 +37,11 @@ browser → S3.
 - **Bytes never cross the WebSocket.** Only signing RPCs, rAF-coalesced
   progress, and completion notifications do. Server cost scales as
   `connections × signing_rate`, not with upload size.
-- **Clients carry no `bucket` / credentials.** `ScopedS3Core` in
-  [`server/server.js`](./server/server.js) **pins `bucket` + `prefix`
-  server-side** (overriding the wcBindable input setters) so a client cannot
-  redirect uploads to another bucket or escape its prefix.
+- **Clients carry no `bucket` / credentials.**
+  [`server/server.js`](./server/server.js) sets `bucket` + `prefix` on the Core,
+  and `S3Core` refuses both from the browser, so a client cannot redirect
+  uploads to another bucket or escape its prefix. Do not open them with
+  `S3Core.withClientAccess()` here.
 - **`ws.on("close", () => core.abort())` is load-bearing.** Without it an
   interrupted multipart leaves orphan parts in S3 — the dead control channel is
   the only path that can reach `abortMultipart`. Never omit it.
@@ -143,8 +144,7 @@ These keep the demos small; production must replace them:
 - **`contentType` is not restricted.** The demo accepts the client's
   content-type (it legitimately describes the picked file). To *constrain*
   allowed types, wrap `IS3Provider` and throw from `presignUpload` /
-  `initiateMultipart` — do **not** add a setter override (that pattern is only
-  for security boundaries like `bucket` / `prefix`).
+  `initiateMultipart`.
 - **The post-process hook just logs.** A real app inserts a DB row, scans, makes
   a thumbnail, etc.; throwing there rejects the upload.
 
@@ -168,7 +168,7 @@ by the one static `delivery/`.
 
 ```
 examples/
-  server/         Core host (ws://…:8080/s3-uploader) — per-conn ScopedS3Core, signing, hooks
+  server/         Core host (ws://…:8080/s3-uploader) — per-conn S3Core, signing, hooks
   delivery/       static delivery (5173/5174/5175/5176) — serves the built clients
   vanilla/        Vite + @wc-bindable/core   bind()          → dist/  (served on 5173)
   react/          Vite + @wc-bindable/react  useWcBindable   → dist/  (served on 5174)
